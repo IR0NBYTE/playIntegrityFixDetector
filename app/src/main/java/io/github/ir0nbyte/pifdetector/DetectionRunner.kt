@@ -1,6 +1,7 @@
 package io.github.ir0nbyte.pifdetector
 
 import android.content.Context
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -141,10 +142,25 @@ class DetectionRunner {
                 vendorSecurityPatch = raw[1].ifBlank { null },
                 vbmetaDigestHex = raw[2].ifBlank { null },
                 vbmetaHashAlg = raw[3].ifBlank { null },
+                bootTimeSecurityPatch = bootTimeSecurityPatch(),
             )
         } catch (e: Throwable) {
             Log.w(TAG, "device facts unavailable", e)
             AttestationAnalysis.DeviceFacts.EMPTY
+        }
+    }
+
+    /**
+     * The security patch level as the runtime read it when it started. The
+     * native facts above are live property reads; this one is the Build
+     * constant, which nothing writing to the property area after boot can
+     * change. Null when Build holds nothing, so a missing value never flags.
+     */
+    private fun bootTimeSecurityPatch(): String? {
+        return try {
+            Build.VERSION.SECURITY_PATCH?.ifBlank { null }
+        } catch (_: Throwable) {
+            null
         }
     }
 

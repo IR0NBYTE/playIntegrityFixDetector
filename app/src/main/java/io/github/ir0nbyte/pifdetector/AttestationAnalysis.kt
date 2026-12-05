@@ -280,12 +280,23 @@ object AttestationAnalysis {
     /** moduleHash, KeyMint 4.0. AOSP and CTS place it in the software-enforced list. */
     const val TAG_MODULE_HASH = 724
 
-    /** Properties read from the device itself, for comparison against attestation. */
+    /**
+     * Properties read from the device itself, for comparison against attestation.
+     *
+     * bootTimeSecurityPatch is the same level as systemSecurityPatch from a
+     * source a late rewrite cannot reach: the android.os.Build constant, which
+     * the runtime read from ro.build.version.security_patch once, when it
+     * started, and never again. On a genuine device the two are equal, because
+     * init will not set a read-only property twice. A simulator that writes
+     * the level it attests into the live property after boot, so that the two
+     * sources this comparison reads agree, leaves the constant as it was.
+     */
     data class DeviceFacts(
         val systemSecurityPatch: String?,
         val vendorSecurityPatch: String?,
         val vbmetaDigestHex: String?,
         val vbmetaHashAlg: String?,
+        val bootTimeSecurityPatch: String? = null,
     ) {
         companion object {
             val EMPTY = DeviceFacts(null, null, null, null)
@@ -306,6 +317,12 @@ object AttestationAnalysis {
         val attestedVendorPatchLevel: Long? = null,
         /** False when there was no hardware-backed, Google-anchored chain to compare. */
         val evaluated: Boolean = true,
+        /**
+         * The OS patch finding stands against the level this device booted
+         * with and not against the live property, which agrees with the
+         * record. Chooses the wording of the row and nothing else.
+         */
+        val osPatchOnlyAgainstBootValue: Boolean = false,
     ) {
         /**
          * Three arms drive the verdict: the OS patch level being newer than the
@@ -720,11 +737,27 @@ object AttestationAnalysis {
             // pinned root, so strictPatchEquality alone does not exclude them.
             val configureSourcedPatchLevel = attVer != null && attVer >= ATTESTATION_VERSION_KEYMASTER_4
 
+            // Each OS arm is asked twice, of the live property and of the
+            // level the runtime read at boot. Where the two are equal, which
+            // is every genuine device, the second question repeats the first.
+            // Where they differ something rewrote a read-only property after
+            // boot, and the record has to hold against both: against the live
+            // value as before, and against the boot value because a simulator
+            // that rewrites the property to match its own record cannot
+            // rewrite that. JingMatrix/TEESimulator 83f75fc does exactly this
+            // and says so: "This reaches getprop only."
+            val bootYm = normalizePropertyPatchToYearMonth(facts.bootTimeSecurityPatch)
+            val equalityGate = strictPatchEquality && configureSourcedPatchLevel
+            val aheadOfLive = attestedPatchIsAheadOfProperty(osYm, sysPropYm)
+            val aheadOfBoot = attestedPatchIsAheadOfProperty(osYm, bootYm)
+            val disagreesWithLive = equalityGate && patchLevelsDisagree(osYm, sysPropYm)
+            val disagreesWithBoot = equalityGate && patchLevelsDisagree(osYm, bootYm)
+
             CrossSourceVerdict(
                 // Ungated on purpose. CTS forbids an attested level NEWER than
                 // the property in every configuration, including the GSI
                 // carve-out, which relaxes only the other direction.
-                osPatchAhead = attestedPatchIsAheadOfProperty(osYm, sysPropYm),
+                osPatchAhead = aheadOfLive || aheadOfBoot,
                 vendorPatchAhead = attestedPatchIsAheadOfProperty(
                     normalizeAttestedPatchToYearMonth(vendorRaw), venPropYm
                 ),
@@ -735,8 +768,11 @@ object AttestationAnalysis {
                 bootHashMismatch = strictPatchEquality && verifiedBootHashMismatch(
                     attHash, facts.vbmetaDigestHex, facts.vbmetaHashAlg
                 ),
-                osPatchDisagrees = strictPatchEquality && configureSourcedPatchLevel &&
-                    patchLevelsDisagree(osYm, sysPropYm),
+                osPatchDisagrees = disagreesWithLive || disagreesWithBoot,
+                // Needs a live value to call it agreeing. With none, the
+                // finding keeps the plain wording.
+                osPatchOnlyAgainstBootValue = sysPropYm != null &&
+                    !(aheadOfLive || disagreesWithLive) && (aheadOfBoot || disagreesWithBoot),
                 vendorPatchCopiedFromSystemProperty =
                     sysPropYmd != null && venPropYmd != null && sysPropYmd != venPropYmd &&
                         vendorYmd != null && vendorYmd == sysPropYmd,
