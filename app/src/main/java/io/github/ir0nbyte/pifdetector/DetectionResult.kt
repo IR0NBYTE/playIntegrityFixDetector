@@ -444,11 +444,26 @@ data class DetectionResult(
         ): String? {
             val reasons = buildList {
                 if (v.osPatchAhead) {
-                    add("attested OS patch level is newer than the device property")
+                    add(
+                        if (v.osPatchOnlyAgainstBootValue) {
+                            "attested OS patch level is newer than the one this device " +
+                                "booted with, although the live property now agrees with it"
+                        } else {
+                            "attested OS patch level is newer than the device property"
+                        }
+                    )
                 }
                 if (v.osPatchDisagrees) {
-                    add("attested OS patch level does not equal the device property " +
-                        "on a locked, verified device")
+                    add(
+                        if (v.osPatchOnlyAgainstBootValue) {
+                            "attested OS patch level does not equal the one this device " +
+                                "booted with on a locked, verified device, although the " +
+                                "live property now agrees with it"
+                        } else {
+                            "attested OS patch level does not equal the device property " +
+                                "on a locked, verified device"
+                        }
+                    )
                 }
                 if (v.bootHashMismatch) {
                     add("attested verified boot hash does not match the device's vbmeta digest")

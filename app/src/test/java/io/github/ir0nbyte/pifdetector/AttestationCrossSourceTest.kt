@@ -271,6 +271,128 @@ class AttestationCrossSourceTest {
         assertFalse(verdict.anyMismatch)
     }
 
+    // The level the runtime read at boot, asked beside the live property. The
+    // record in these tests attests 2024-08.
+
+    /** Every genuine device: the two sources are equal, so nothing changes. */
+    @Test
+    fun bootValueEqualToThePropertyChangesNothing() {
+        val without = AttestationAnalysis.crossSourceMismatch(
+            realAkitaExtension(), factsWithPatch(live = "2024-08-05", boot = null),
+            strictPatchEquality = true,
+        )
+        val with = AttestationAnalysis.crossSourceMismatch(
+            realAkitaExtension(), factsWithPatch(live = "2024-08-05", boot = "2024-08-05"),
+            strictPatchEquality = true,
+        )
+        assertEquals(without, with)
+        assertFalse(with.anyMismatch)
+        assertFalse(with.osPatchOnlyAgainstBootValue)
+    }
+
+    /**
+     * The property was rewritten after boot to the level the record attests,
+     * so the live comparison is satisfied. The level the device booted with is
+     * older than the record, which CTS forbids in every configuration.
+     */
+    @Test
+    fun recordAheadOfTheBootValueIsAMismatchAlthoughThePropertyAgrees() {
+        val verdict = AttestationAnalysis.crossSourceMismatch(
+            realAkitaExtension(), factsWithPatch(live = "2024-08-05", boot = "2023-01-05"),
+        )
+        assertTrue(verdict.osPatchAhead)
+        assertFalse(verdict.osPatchDisagrees)
+        assertTrue(verdict.osPatchOnlyAgainstBootValue)
+        assertTrue(verdict.anyMismatch)
+    }
+
+    /** A record OLDER than the boot value is a lag unless the strict gate is open. */
+    @Test
+    fun recordBehindTheBootValueNeedsTheStrictGate() {
+        val facts = factsWithPatch(live = "2024-08-05", boot = "2025-03-05")
+
+        val loose = AttestationAnalysis.crossSourceMismatch(realAkitaExtension(), facts)
+        assertFalse(loose.anyMismatch)
+        assertFalse(loose.osPatchOnlyAgainstBootValue)
+
+        val strict = AttestationAnalysis.crossSourceMismatch(
+            realAkitaExtension(), facts, strictPatchEquality = true,
+        )
+        assertFalse(strict.osPatchAhead)
+        assertTrue(strict.osPatchDisagrees)
+        assertTrue(strict.osPatchOnlyAgainstBootValue)
+        assertTrue(strict.anyMismatch)
+    }
+
+    /** A finding the live property already carries keeps its own wording. */
+    @Test
+    fun aFindingAgainstThePropertyIsNotRelabelled() {
+        val verdict = AttestationAnalysis.crossSourceMismatch(
+            realAkitaExtension(), factsWithPatch(live = "2023-01-01", boot = "2024-08-05"),
+        )
+        assertTrue(verdict.osPatchAhead)
+        assertFalse(verdict.osPatchOnlyAgainstBootValue)
+    }
+
+    /** With no live value there is nothing to call agreeing. */
+    @Test
+    fun bootValueAloneFlagsWithThePlainWording() {
+        val verdict = AttestationAnalysis.crossSourceMismatch(
+            realAkitaExtension(), factsWithPatch(live = null, boot = "2023-01-05"),
+        )
+        assertTrue(verdict.osPatchAhead)
+        assertFalse(verdict.osPatchOnlyAgainstBootValue)
+    }
+
+    /** A boot value that is absent or not a date never flags. */
+    @Test
+    fun unusableBootValueIsIgnored() {
+        for (boot in listOf(null, "", "unknown", "2024", "2024-08-05-1")) {
+            val verdict = AttestationAnalysis.crossSourceMismatch(
+                realAkitaExtension(), factsWithPatch(live = "2024-08-05", boot = boot),
+                strictPatchEquality = true,
+            )
+            assertFalse("boot value '$boot'", verdict.anyMismatch)
+            assertFalse("boot value '$boot'", verdict.osPatchOnlyAgainstBootValue)
+        }
+    }
+
+    /** The row says which source the finding stands against. */
+    @Test
+    fun theRowNamesTheBootValueWhenOnlyItDisagrees() {
+        fun detail(live: String?, boot: String?, strict: Boolean): String? {
+            val verdict = AttestationAnalysis.crossSourceMismatch(
+                realAkitaExtension(), factsWithPatch(live, boot), strictPatchEquality = strict,
+            )
+            return DetectionResult.fromBitmask(
+                DetectionResult.DETECTION_ATTEST_CROSS_SOURCE, crossSource = verdict,
+            ).single { it.flag == DetectionResult.DETECTION_ATTEST_CROSS_SOURCE }.detail
+        }
+
+        assertEquals(
+            "attested OS patch level is newer than the one this device booted with, " +
+                "although the live property now agrees with it",
+            detail(live = "2024-08-05", boot = "2023-01-05", strict = false),
+        )
+        assertEquals(
+            "attested OS patch level does not equal the one this device booted with " +
+                "on a locked, verified device, although the live property now agrees with it",
+            detail(live = "2024-08-05", boot = "2025-03-05", strict = true),
+        )
+        assertEquals(
+            "attested OS patch level is newer than the device property",
+            detail(live = "2023-01-01", boot = "2023-01-01", strict = false),
+        )
+    }
+
+    private fun factsWithPatch(live: String?, boot: String?) = AttestationAnalysis.DeviceFacts(
+        systemSecurityPatch = live,
+        vendorSecurityPatch = "2024-08-05",
+        vbmetaDigestHex = realBootHashHex,
+        vbmetaHashAlg = "sha256",
+        bootTimeSecurityPatch = boot,
+    )
+
     // Regression tests for the DER-scoping attacks. The lookups must read the
     // real top-level authorization entry, not one an adversary can position
     // where a strict verifier would never look.
