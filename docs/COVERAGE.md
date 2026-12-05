@@ -1070,6 +1070,21 @@ nothing. NeoZygisk and ReZygisk remap an isolated uid to its owning app by a
 stat on `app_data_dir`, which cannot work if that is null for an app zygote.
 None of the three has a rule that names the app zygote.
 
+That leaves the answer to whatever the root solution says about the isolated
+uid itself, and the two NeoZygisk backends answer differently
+(`loader/src/injector/module.cpp:411-440` at `cc0bbba`). Under Magisk its
+daemon looks the uid up with `pm list packages --uid` and then the DenyList
+table (`zygiskd/src/root_impl/magisk.rs:79-101`); an isolated uid belongs to no
+package, so the answer is no and the app zygote keeps its mounts, which is
+what the open issue `JingMatrix/NeoZygisk#183` reports. Under KernelSU it asks
+the kernel (`zygiskd/src/root_impl/kernelsu.rs:254-262`), and
+`ksu_uid_should_umount` gives a uid with no profile the default one, which
+unmounts (`kernel/policy/allowlist.c:290-305` and `:55` at `3435170`,
+unchanged in KernelSU-Next `5651899`). So on KernelSU with NeoZygisk the app
+zygote of every app without root is reverted and 906 has nothing to read. A
+log posted to `JingMatrix/NeoZygisk#185` on 2026-11-20 shows it happening on
+KernelSU Next 3.4.2: `[com.bmelat.mobile_zygote] is on the denylist`.
+
 The app declares one such service, `AppZygoteService`, with no
 `zygotePreloadName`. On each run the detector binds it, asks it once, and
 unbinds. The child runs the same native mount classification the main
@@ -1112,6 +1127,8 @@ process's mounts, which can only ever be silence under this rule.
 ### What defeats it
 
 - A hider that reverts the mounts for the app zygote and its children too.
+  NeoZygisk on KernelSU is one, by the reading above: KernelSU answers
+  "unmount" for any uid that has no profile, and an app zygote's uid has none.
 - Devices below API 29, which have no app zygote.
 - A device or ROM where the service cannot start, or does not answer within
   4000 ms.
