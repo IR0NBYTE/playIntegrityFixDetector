@@ -79,7 +79,7 @@ rows that rest on them:
 | DEBUGGER | TracerPid, FLAG_DEBUGGABLE (release only) | Yes | Both work in-process | Any debugger that clears TracerPid |
 | FRIDA | TCP connect to 27042/27043, thread names, maps scan, parent cmdline, legacy /proc/net/tcp | Partly | Port, thread and maps checks work in-process. Two arms fail open: the parent-cmdline read needs /proc/<ppid>/cmdline, which hidepid denies, and the /proc/net/tcp scan is filtered empty for untrusted_app on Android 10+. Where that table is readable (API 24 to 28, device-wide) reason 203 fires only on a row whose local port is 27042 or 27043 and whose state is 0A (LISTEN); it used to match the port anywhere on the line, so another app's connection to a remote server on 27042 counted | A gadget on a non-default port with renamed threads |
 | ZYGISK | maps needles, env vars, ro.magisk.zygisk, /data/adb probes, root-manager packages, su and busybox paths, module names from mountinfo | Yes | Fires on the test device via maps and the new mountinfo module-name harvest. Busybox (306) is noted only beside another arm in this group and never sets the bit alone, because OEMs ship it in /system/bin, /system/xbin or /vendor/bin of production images | Trace-cleaning Zygisk implementations, denylist, a renamed manager package |
-| ROOT_HIDER | mountinfo source and mount-root analysis, OverlayFS on /system, anonymous rwxp count | Yes | Fires on the test device: 6 tmpfs mounts over system partitions whose source is not tmpfs, plus one /adb/ bind that leaks the module name. Reason 905 adds the case where a root tmpfs shadows nothing at all, which is what a module-less install looks like and what returned a mask of zero on a live Magisk 31.1 emulator. It matches the mount source against a needle rather than reporting any non-`tmpfs` source, because an unrooted API 23 image mounts `/sys/fs/cgroup` as `- tmpfs none` and the general rule would have convicted it. See the section on it below | The app being on the denylist, and SUSFS sus_mount, which falsifies mountinfo in kernel. 905 specifically is defeated by renaming the mount source, which is one line for whoever ships it |
+| ROOT_HIDER | mountinfo source and mount-root analysis, an overlay over /system that has a writable layer, anonymous rwxp count | Yes | Fires on the test device: 6 tmpfs mounts over system partitions whose source is not tmpfs, plus one /adb/ bind that leaks the module name. Reason 905 adds the case where a root tmpfs shadows nothing at all, which is what a module-less install looks like and what returned a mask of zero on a live Magisk 31.1 emulator. It matches the mount source against a needle rather than reporting any non-`tmpfs` source, because an unrooted API 23 image mounts `/sys/fs/cgroup` as `- tmpfs none` and the general rule would have convicted it. See the section on it below | The app being on the denylist, and SUSFS sus_mount, which falsifies mountinfo in kernel. 905 specifically is defeated by renaming the mount source, which is one line for whoever ships it |
 | BOOTLOADER | verifiedbootstate, flash.locked, veritymode, vbmeta.device_state, ro.debuggable, ro.secure, oem_unlock_allowed | Partly | Reads what the properties say. ro.secure is labelled userdebug_or_eng_prop and is denied to untrusted_app, so that arm silently no-ops. oem_unlock_allowed (508) is the Developer options switch, which a locked retail phone can have on, so it is noted only beside another arm and never sets the bit alone | Any resetprop-based property sanitizer; all of these are ordinary properties |
 | SIGNATURE | signing cert SHA-256 against a build-time digest, fail-closed | Yes | Works; compiled out in debug and when no digest is supplied | Signature-spoofing frameworks that swap the PackageInfo CREATOR |
 | PROP_SPOOF | fingerprint vs brand, production-claim vs build type and tags, property read latency, board vs SoC, a `/dev/__properties__` area mapped private rather than shared, an area holding allocated space its own trie can no longer reach, a property name out of order in the trie level that indexes it, a property name that disagrees with the trie path reaching it, and an `android.os.Build` constant that no longer matches the live property it was read from, and an empty `ro.board.first_api_level` sitting above the properties init set after it | Yes | Directional, only fires when the scalars claim a clean production build. The mapping arm is the one that does not depend on what the scalars say: bionic passes `MAP_SHARED` in `map_fd_ro`, `map_prop_area_rw` and the property-info parser, byte identical from `android10-release` to the current tree, and `fork` carries sharing across the zygote, so every property area on a stock device reads `s`. Measured silent on four devices: 14 areas on a Pixel 7a, 15 on an SM-G780G, 14 on a moto g04 and 68 in the app process on an SM-A065F, 111 areas and not one of them private. The arm is also the reason reasons 801 to 805 now reach a report at all; before 3.1 the walk ended at its first finding with a bare `return true`, so the flag lit with nothing to say. The accounting arm added in 3.2 is the one that reads the area's contents rather than its mapping flags, and it is the first arm in this file to ship with a positive witness as well as a negative one: it fires on an SM-A065F running Magisk 30.6 and is silent on an API 30 emulator. See the section on it below | Global, self-consistent property rewriting. For the mapping arm specifically, a virtualizer that gives up the private page and goes back to hooking reads, which puts it back in front of the latency arm. An app-cloning or container host that re-maps the property area for its guests would read `p` and would be reported; that is environment manipulation rather than a stock device, but it is a real false positive vector and is not gated. For the accounting arm, `resetprop --compact` rebuilds the area and erases the evidence completely: a compacted area is byte for byte identical to one where the property was never set, so that arm now reads only a stack on Magisk v30.7 or older, or one without PlayIntegrityFork, and no contents-reading arm can replace it. The two trie-invariant arms are the part compaction does not hide, and they are bounded in the other direction: 808 needs a same-length neighbour to pin the edited node's slot, which only 48.3% of properties have, and 809 is defeated by rewriting both copies of the name consistently. See the two sections on them below. 810 is defeated by any rewrite that lands before zygote reads the properties; see its section 811 is silent wherever the property already exists, below API 29, and wherever its anchors are not in its area (API 30 measured); see its section |
@@ -89,7 +89,7 @@ rows that rest on them:
 | ATTEST_ANOMALY | chain signatures, CA issuers, root anchoring, challenge echo, RootOfTrust vs structural root hiding (901, 902, 903, 905, never the 904 mapping count), boot properties vs RootOfTrust when the native engine reported | Yes | Fires on the SM-A065F as reason 1206: a module rewrites `ro.boot.verifiedbootstate` to green and `ro.boot.flash.locked` to 1, so reasons 501 and 504 go correctly silent, and the spoof then contradicts the genuine hardware root of trust. The cross-check catches exactly what the property arm loses. Each of the six arms got a reason code, 1201 to 1206, in that round: until then the bit lit this row with no line under it, because the other bits this probe sets name themselves through the verdict objects and this one had none. See the section on it below. Root anchoring no longer convicts every chain it cannot anchor: a hardware chain that verifies end to end and ends in a self-signed root this build does not recognise is reported as unverifiable and sets nothing, so a new Google root or an OEM's own root is not called a forgery. See the section on that below | A keystore simulator that also sanitizes the properties it contradicts. A simulator that signs its chain up to a self-signed root of its own invention now lands on the unverifiable row rather than on this bit, which is the price of not convicting a root nobody here has seen |
 | ATTEST_FORGERY | attest-key provocation, auth-bound SHA-512 provocation, self-signed single cert (each provocation arm names itself with a code from 1114 to 1124), plus two keystore boundary probes: a key generated with no attestation challenge, and a challenge one byte past the documented 128 byte maximum, plus the identifier probe: an ordinary attestation record that carries a device identifier nothing asked for, a record carrying an identifier this app cannot request at all, and a device-properties request that is accepted and then attests nothing or attests identifiers the secure environment did not vouch for, plus the StrongBox cross-check: an ordinary key the keystore labels StrongBox, or a record claiming StrongBox, after keystore2 has already said it has no StrongBox instance, and a StrongBox key served on a device whose own feature list declares no StrongBox, and a secure element that accepts a 192 bit AES key, plus the companion algorithm cross-check: a hardware-backed, Google-rooted EC chain beside an RSA chain from the same keystore that ends in an instance of an AOSP software attestation root | Yes | Works. The tag-503 arm now fires on nothing current and is retained only for TEESimulator v3 and older. The boundary arms are silent on both bench devices, which is the documented answer: a no-challenge key comes back self-signed with no record, and a 129 byte challenge draws INVALID_INPUT_LENGTH. Both are quoted from the KeyMint HAL, and both are answered by KeyMint rather than by the framework, so they reach the layer a simulator replaces. Quoted from the KeyMint HAL is also where the length arm stops: the 128 byte limit is stated only by KeyMint's Tag.aidl, and the Keymaster 3.0, 4.0 and 4.1 HALs describe ATTESTATION_CHALLENGE with no length at all. So reasons 1103 and 1104 are judged only when the legal 128 byte request was served and its own record carries attestation version 100 or higher, and a Keymaster-era TA that accepts 129 bytes, which is following its own contract, is not reported. This is the same shape as the AES 192 arm below, a rule from one generation's HAL applied to every generation, closed before a genuine device was caught by it. Measured on 2026-11-12, a retail SM-G780G, Keymaster 4.0 behind keystore2, also refuses a 129 byte challenge. The gate stays anyway, because one vendor is not a generation. Reason 1104 is gated together with 1103, and that has a cost: a simulator that claims a pre-KeyMint attestation version in its own record is judged by neither. The identifier arms are silent on both bench devices for the same kind of reason: an ordinary record carries no identifier tag at all, and the device-properties request is refused with CANNOT_ATTEST_IDS, which Tag.aidl requires from a device that cannot attest its identifiers. The accepted path is now witnessed too, on the phone station rather than the local bench, and on two vendors rather than one. A Pixel 7a and a moto g04, both declaring `android.software.device_id_attestation`, accept the device-properties request and each return tags 710, 711, 712, 716 and 717, brand, device, product, manufacturer and model, in the **hardwareEnforced** list at TrustedEnvironment level, with an empty softwareEnforced list and no privileged identifier. The two agree on every field while differing in silicon, vendor and KeyMint version, 300 against 200, so the shape the arms expect is not one implementation's habit. All three arms that judge an acceptance are therefore silent on genuine devices that perform the attestation, which is what they could not previously be checked against. The StrongBox arms are silent on all five devices measured. On the two with no secure element, a Samsung SM-A065F TEE and the AOSP emulator, the StrongBox request is refused with `StrongBoxUnavailableException` and nothing else comes back labelled StrongBox. On the three from the phone station the served path is witnessed as well: a Pixel 7a at `strongbox_keystore=300` and a Samsung SM-G780G at `strongbox_keystore=4` both declare StrongBox and serve it, so the undeclared arm stays silent, and a moto g04 declares none and refuses. That refusal is a platform answer rather than a framework one, which is the whole reason the arm is worth having: keystore2's `get_security_level` returns `HARDWARE_TYPE_UNAVAILABLE` when no KeyMint instance is registered at that level, `AndroidKeyStoreKeyPairGeneratorSpi` maps that one error to `StrongBoxUnavailableException`, and there is no `hasSystemFeature` test anywhere in the generate path. Both claim arms and the served-and-honest row are therefore hardware-witnessed. The AES 192 arm is the constraint half and is witnessed on both sides of its own gate, which is the only reason it ships: the Pixel 7a, a KeyMint 300 secure element, **refuses** the 192 bit key exactly as `IKeyMintDevice.aidl` requires, and the SM-G780G, a Keymaster 4.0 secure element at feature version 4, **accepts** it. The second measurement is why the arm is gated on the StrongBox generation: see the entry below. Ungated, this check reported a stock, locked, green-boot retail handset, which is the exact failure this file exists to catch. The companion algorithm arm is silent on four devices spanning three keystore generations. On the SM-A065F, the only one that opens its gate, the EC and RSA chains are identical above the leaf and both end in Key Attestation CA1. On the three emulator images the gate closes before the RSA key is requested at all, which is both the correct answer and the cost guard. The arm's own false positive vector was found and designed out before it shipped rather than after, which is a first for this file: see the section below | Simulators that honour setAttestKeyAlias and auth-bound keys. A simulator that fills the identifier block unconditionally, which is what forging device-properties attestation takes. The known false positive vector mirrors the over-limit one: the Tag.aidl sentence that identifier tags "must be set only when requesting attestation of the device's identifiers" is addressed to the caller, so an OEM KeyMint that populates the identifier block unprompted would be reported. The privileged half carries no such risk, because an app without READ_PRIVILEGED_PHONE_STATE receiving an attested serial or IMEI is a platform violation on any reading. For the boundary arms, a simulator that reproduces both behaviours exactly. The known false positive vector is an OEM KeyMint that accepts an over-limit challenge: Tag.aidl says INVALID_INPUT_LENGTH "should" be returned rather than must, so a non-conformant implementation would be reported. A Keymaster TA that accepts one is not a vector, because the arm says nothing below attestation version 100. For the StrongBox arms, a simulator that registers a fake StrongBox KeyMint instance, or a forged record copied from a leaked StrongBox keybox onto a device with no secure element. The two arms that need keystore2 to have denied StrongBox carry no false positive vector at all, because a device claiming a part it has just said it does not have has contradicted itself whatever any document says. The third arm does carry one: it reads the feature list as the authority on whether the hardware is there, which is what CTS does, so an OEM that ships the StrongBox HAL instance and omits the feature entry would be reported. The AES 192 arm's residual vector is a KeyMint secure element that supports 192 anyway, which its own HAL forbids in the exclusive form ("must only support 128 and 256-bit keys"). The pre-KeyMint case is no longer a vector but a measured fact, and is gated out rather than disclosed. For the companion algorithm arm, a software KeyMint that refuses to serve an attested RSA key at all, which reads as could-not-tell and sets nothing, or one that ships a complete RSA entry in its keybox so the fallback never runs. The residual false positive vector is a genuine device whose EC chain anchors to a pinned Google root while its RSA chain ends in an AOSP software root, which would require the device to hold a factory keybox for one algorithm and nothing for the other. No device measured does this, and a pre-RKP factory keybox has not been asked |
 | ATTEST_REVOKED | chain serials against Google's published revocation list, offline snapshot plus optional online refresh. Informational only: sets no detection bit | Yes | See the section below | A keybox not yet published as revoked, which is the normal case for a fresh rotation |
-| ATTEST_CROSS_SOURCE | attested osPatchLevel NEWER than `ro.build.version.security_patch`, which is ungated because CTS forbids it in every configuration; the two levels DISAGREEING in either direction, behind a locked-and-verified gate plus a Keymaster 4 gate; the attested verifiedBootHash differing from `ro.boot.vbmeta.digest` when both are real 32-byte digests. Six arms are computed and reported but do NOT drive the verdict: both vendor-patch arms, the absent boot patch level, a month-precision day field, a day-precision tag whose day is 00 (the HAL permits it), and an attested boot hash carrying no usable digest | Yes | Silent on all three. The OS comparison resolves real-to-real on each (202412, 202409, 202508). The boot-hash arm drives the verdict on the strength of three vendors agreeing plus the VTS assertion, rather than one device family | A simulator that also rewrites the properties in the same pass, or scopes its spoof to other packages so our process is served the genuine record |
+| ATTEST_CROSS_SOURCE | attested osPatchLevel NEWER than `ro.build.version.security_patch`, which is ungated because CTS forbids it in every configuration; the two levels DISAGREEING in either direction, behind a locked-and-verified gate plus a Keymaster 4 gate, both asked of the live property and of `Build.VERSION.SECURITY_PATCH`, the level the runtime read at boot; the attested verifiedBootHash differing from `ro.boot.vbmeta.digest` when both are real 32-byte digests. Six arms are computed and reported but do NOT drive the verdict: both vendor-patch arms, the absent boot patch level, a month-precision day field, a day-precision tag whose day is 00 (the HAL permits it), and an attested boot hash carrying no usable digest | Yes | Silent on all three. The OS comparison resolves real-to-real on each (202412, 202409, 202508). The boot-hash arm drives the verdict on the strength of three vendors agreeing plus the VTS assertion, rather than one device family | A simulator that rewrites the property before zygote reads it, so the live value and the Build constant carry the same forged level, or one that scopes its spoof to other packages so our process is served the genuine record. Rewriting the live property after boot no longer does it, see the section on a patch level the property was rewritten to match |
 | ATTEST_SOFTWARE | software-level attestation on a device presenting as production hardware with a declared hardware-backed keystore | Yes | Silent on the test device, whose chain is TrustedEnvironment and Google anchored | Presenting honestly as an emulator, which is also the legitimate case |
 | ATTEST_VALIDITY | Issuer certificate validity windows. An inverted or zero-width window is the only finding. Expiry, a clock behind the derived floor, and a recent lapse are reported and set no bit | Yes | Silent on all three. The moto g04 reports CLOCK_BEHIND, which is correct: its clock is thirteen months behind, and that is exactly the state in which a genuine device serves a lapsed certificate. That outcome renders as not observable rather than as a review item, because a wrong device clock is a condition of the device and two of the three test handsets have one. Expiry is judged against a floor built only from witnesses that cannot be later than now (issuer notBefore, the newest embedded root, attested and system patch months), never from the device clock | Nothing: expiry is not a finding here by design. Google's own attestation guidance tells verifiers to trust chains to the published roots regardless of validity period, and batch certificates are shared across a production run |
 | ATTEST_VERSION | Attested schema and KeyMint versions against the most this platform can emit, from each release's frozen KeyMint AIDL, and against the device's own hardware_keystore feature declaration. Row identity only; nothing sets this bit | Yes | Silent on all three: each sits at or below its bound (300/300 at SDK 35, schema 3 and Keymaster 4.0 at SDK 33, 200/200 at SDK 34). The Samsung declares feature version 4, which is not a centennial KeyMint version, so the declared-HAL arm correctly skips it | Nothing to defeat. The named adversary moved this field in the LOW direction, which a high-side comparison cannot catch, and a vendor TA update past the system image's own release makes a genuine device read as ahead of its bound |
@@ -589,8 +589,8 @@ proof while adding no evidence of its own.
 
 1205 now reads the engine's reason codes instead of its bit, and only the
 structural arms drive it: 901 a tmpfs over a read-only system partition, 902 a
-bind mount rooted under /adb, 903 an overlay over /system, and 905 a tmpfs named
-after a root solution. 904 still lights the Root Hider row on its own. Every
+bind mount rooted under /adb, 903 an overlay over /system with a writable
+layer, and 905 a tmpfs named after a root solution. 904 still lights the Root Hider row on its own. Every
 ROOT_HIDER code has to be listed as structural or as heuristic, and a unit test
 fails when a new one is neither, so the next 9xx arm cannot drive this reason by
 default.
@@ -645,13 +645,11 @@ the Key Attestation row reads **unverifiable**: the chain verifies, but it ends
 in a root this build does not recognise, so nothing in the record was judged. A
 row that something else already convicted is never softened by this.
 
-Everything else keeps 1203 exactly as before. An AOSP software root under a
-record claiming a TEE or StrongBox is a contradiction rather than an unknown. A
-chain whose top is not self-signed does not end in a root at all. A chain of one
-certificate is the attested key itself, never a root, so it does not qualify
-either; that is a reading of "the last certificate" this file adds, because the
-alternative would let a lone self-signed certificate carrying a hardware claim
-pass the gate.
+What keeps 1203 is a chain that does not end in a root. A chain whose top is
+not self-signed does not end in one at all. A chain of one certificate is the
+attested key itself, never a root, so it does not qualify either; that is a
+reading of "the last certificate" this file adds, because the alternative would
+let a lone self-signed certificate carrying a hardware claim pass the gate.
 
 The active probe's own unanchored arm would convict the same observation a
 second time, so it is told the passive probe already explained the chain, the
@@ -661,6 +659,134 @@ What this costs: a simulator that signs its chain up to a self-signed root of
 its own invention now produces an unverifiable row rather than a red one. That
 is a review state, not a pass, and every other check in this file still runs
 against it.
+
+### The AOSP software root under a hardware claim
+
+This section used to say that an AOSP software root under a record claiming a
+TEE or StrongBox "is a contradiction rather than an unknown", and 1203
+convicted it. A stock phone produces it. On 2026-12-06 a Huawei EVE-LX9
+(EMUI 12 on Android 10, Kirin 710, locked, verified boot green, no Google
+services and no Google system package at all) was read with the opt-in chain
+dump, for an EC key and an RSA key:
+
+| | EC | RSA |
+|---|---|---|
+| Chain | 3 certificates, each verifying under the next | the same |
+| Top certificate | self-signed, classified `AOSP_SOFTWARE` | the same |
+| Anchored to a pinned Google root | no | no |
+| attestationVersion, keymasterVersion | 2, 3 | 2, 3 |
+| attestationSecurityLevel, keymasterSecurityLevel | TRUSTED_ENVIRONMENT, TRUSTED_ENVIRONMENT | the same |
+| Root of trust | in the hardware-enforced list: locked, Verified, a 32 byte key | the same |
+
+That secure environment was never given a Google key. It signs with the AOSP
+attestation key and writes what it is, a TEE, into the record. The detector
+answered with reason 1203 and, together with the overlay finding described in
+the next section, called a stock phone an integrity violation.
+
+So the shape is now the second one that is reported and not convicted
+(`unanchoredChainEndsInSoftwareRoot`): the top is an AOSP software root, by
+`classifyRoot`, and self-signed. The Key Attestation row reads
+**unverifiable**, in its own words: the chain ends in the AOSP software
+attestation root although the record claims a secure environment, a device
+whose secure environment was never given a Google key reads this way, and so
+does a simulator with no keybox. A record that does not echo its challenge is
+still 1204 under either shape.
+
+What this costs is stated plainly because it is real. The AOSP attestation
+keys are public, and a simulator running on the keybox it ships with produces
+this exact chain. 1203 used to convict that install on its own. It no longer
+does, and nothing in the chain can tell it from the Huawei. Such an install is
+left to the arms that look at behaviour and at the device: the provocations
+other than the unanchored one, and the mount and property arms. The checks
+that read the record itself, 1205 among them, do not run on a chain that
+stopped at this gate. The active probe is told the passive probe already
+explained this chain too.
+
+Measured 2026-12-06 on the same Huawei, with the build that made the change:
+the verdict is `0x0 []` where it was `0x4100 [903, 1203]`, and the card reads
+"Review Needed, 2 of 14 observable checks need review" where it read
+"Integrity Violation, 2 of 14 checks failed". The two rows are this one and
+the revocation row, which is never evaluated on a chain that stops at a trust
+gate. A unit test builds the card from the outcome this gate returns and holds
+it to exactly those two rows and no finding.
+
+## An overlay over /system that a stock phone has
+
+Reason 903 used to fire on any overlay mounted at or under `/system`. The
+same Huawei has three, and they are the manufacturer's:
+
+```
+3796 3725 0:39 / /system/product/priv-app ro,relatime master:41 - overlay overlay ro,seclabel,lowerdir=/preas/priv-app:/system/product/priv-app
+3797 3725 0:40 / /system/product/app ro,relatime master:42 - overlay overlay ro,seclabel,lowerdir=/preas/app:/system/product/app
+3798 3725 0:41 / /system/product/etc/permissions ro,relatime master:43 - overlay overlay ro,seclabel,lowerdir=/preas/oversea/permissions:/system/product/etc/permissions
+```
+
+`/preas` is a preload partition, an erofs image on `253:14` mounted read-only,
+and the root it is laid over is another erofs image, on `253:6`. Neither layer
+can be written by anything short of reflashing a verified partition, and there
+is no `upperdir`. The detector answered 903.
+
+What a root solution's overlay has, and these do not, is somewhere to put its
+own files. So the rule now asks where the layers live
+(`judgeSystemOverlay`):
+
+- An `upperdir` or a `workdir` is a writable layer, and convicts.
+- Otherwise every lower layer is resolved to the mount it lies on: the longest
+  mount point that is the path or an ancestor of it, the later record winning,
+  other overlays passed over. The overlay convicts when one of those mounts is
+  not a sealed image.
+- A sealed image is a mount whose superblock options say `ro` and whose device
+  major is neither 0 nor 7. Major 0 is every filesystem with no device behind
+  it, tmpfs among them. Major 7 is the loop driver, whose backing file can sit
+  on a writable partition.
+
+What the rule cannot read is silence: a record that does not parse or is
+longer than the 4095 bytes one read holds, an overlay with no layer list, a
+layer that is not an absolute path or carries an escape, a layer no mount in
+the table covers, and a table the read budget cut short.
+
+### What defeats it
+
+- A layer whose mount this process cannot see. The layer then resolves to the
+  mount beneath it, and when that is the system image the overlay reads as
+  sealed.
+- A layer that lives inside another overlay. Overlays are passed over when a
+  layer is resolved, because the commonest layer of all is the overlay's own
+  mount point, so the outer overlay answers for itself only.
+- An overlay record written so the rule cannot read it: longer than 4095
+  bytes, or with an escaped layer path.
+- Reverting the overlay for this process, which is what a denylist does, and
+  hiding the record, which is what SUSFS does. The root solutions that moved
+  from overlays to bind mounts are not this rule's to catch at all; 901, 902
+  and 905 read those.
+
+### What could still falsely accuse
+
+A manufacturer that lays a writable partition, a loop image or a tmpfs under
+`/system` in its own stock build. None of the seven phones measured does. The
+new rule convicts strictly less than the old one, which fired on every overlay
+at or under `/system` whatever it was made of, so no device that was silent
+before can flag now.
+
+### What it has been measured on
+
+Measured 2026-12-06 on the debug build of the commit that changed the rule.
+
+| Device | State | Overlays over /system | Verdict |
+|---|---|---|---|
+| Huawei EVE-LX9, API 29 | retail stock, locked | three, every layer a read-only image | `0x0 []`, where it was `0x4100 [903, 1203]` |
+| SM-G780G, API 33 | retail stock | none | `0x0 []` |
+| moto g04, API 34 | retail stock | none | `0x0 []` |
+| Mobicel IX PRO, API 33 | retail stock | none | `0x0 []` |
+| itel A632WM, API 33, 32-bit | retail stock | none | `0x0 []` |
+| Pixel 7a, API 35 | rooted, Magisk 28.1 | none | `0x4106 [201, 305, 901, 905, 1206]`, unchanged |
+| Nothing Phone (2a), API 34 | rooted with Magisk, bootloader unlocked | none | `0x114 [305, 308, 501, 504, 505, 508, 901, 905]`, unchanged |
+
+No phone on the bench has an overlay with a writable layer, so the convicting
+side has not been witnessed on hardware. It is held by the engine's self test:
+21 mount tables, among them the three records above, a layer on `/data`, a
+layer on a tmpfs, an `upperdir`, a loop device and a read-only tmpfs. The self
+test ran on all seven phones and passed on each.
 
 ## A root tmpfs that shadows nothing
 
@@ -1042,13 +1168,29 @@ at 808, with `ro.vendor.api_level` far behind them at 3900 and 5800. The
 Pixel 7a and an API 34 emulator lack the board property and hold the two
 anchors in the same order.
 
-Not measured. The positive was made by init, with `setprop` from a root
-shell, and not by Magisk's `resetprop`. Both end in `__system_property_add`,
-and `native/src/core/resetprop/cli.rs` takes that path for a missing `ro.`
-property with no check on the value, but PlayIntegrityFork itself has not
-been run on the bench. No stock device that ships the property empty has been
-seen either, so the branch that keeps such a device silent is covered by the
-self test only.
+That positive was made by init, with `setprop` from a root shell. On
+2026-12-06 it was repeated with the module itself: PlayIntegrityFork's CI
+build #680 (`ae1aa8e`, `v19(190001)`, module id `playintegrityfork`) installed
+through Magisk 31.1 on a throwaway API 34 emulator, Zygisk off. Its
+`post-fs-data.sh:52-54` still holds the `addprop_if_missing` call and
+`common_func.sh:2` the opt-out.
+
+| State | `ro.board.first_api_level` | The arm's branch | Verdict |
+|---|---|---|---|
+| no module | absent | absent, silent | `0x100 [905]` |
+| module installed, rebooted | present and empty | empty and above every anchor | `0x184 [305, 802, 811, 901, 905]` |
+| the same, on a second wiped data partition | present and empty | empty and above every anchor | `0x184 [305, 802, 811, 901, 905]` |
+| `skipaddprop` added, rebooted | absent | absent, silent | `0x184 [305, 802, 901, 905]` |
+
+The other new reasons are not 811's. With Magisk fully set up its su binary
+and its tmpfs over `/system/bin` appear (305, 901), and the module resets the
+build type and tags to a production build's on an image whose fingerprint
+says `userdebug`, which is what 802 reads. On a retail build that reset
+changes nothing.
+
+Not measured. No stock device that ships the property empty has been seen, so
+the branch that keeps such a device silent is covered by the self test only.
+The module was run on an emulator and not on a phone.
 
 ## Root mounts hidden from the app but not from its own helper
 
@@ -1156,9 +1298,84 @@ all.
 The child answered on every device, with no timeout, the moto g04 being the
 slowest phone on the bench. The 47 non-UI instrumented tests pass on all four.
 
+Measured again 2026-12-06, on seven phones.
+
+| Device | State | The child reported | Verdict |
+|---|---|---|---|
+| Huawei EVE-LX9, API 29 | retail stock, no Google services | nothing | `0x0 []` |
+| SM-G780G, API 33 | retail stock | nothing | `0x0 []` |
+| moto g04, API 34 | retail stock | nothing | `0x0 []` |
+| Mobicel IX PRO, API 33 | retail stock | nothing | `0x0 []` |
+| itel A632WM, API 33, 32-bit | retail stock | nothing | `0x0 []` |
+| Nothing Phone (2a), API 34 | rooted with Magisk, bootloader unlocked, nothing hidden from the app | 901, 905 | `0x114 [305, 308, 501, 504, 505, 508, 901, 905]` |
+| Pixel 7a, API 35 | rooted, the app not on the DenyList | 901, 905 | `0x4106 [201, 305, 901, 905, 1206]` |
+
+The Huawei is API 29, the lowest level that has an app zygote, and the itel
+runs the engine as a 32-bit process. Reason 201 on the Pixel 7a is a listener
+on 127.0.0.1:27042 that was on the phone that day, and nothing this probe
+does. The 47 non-UI and the 6 UI instrumented tests pass on all seven.
+
 Not measured: any hider but Magisk 28.1 with Zygisk, the DenyList and Shamiko.
 ReZygisk, NeoZygisk, KernelSU and APatch are read from source above and have
-not been run. Nothing below API 30 has been run either.
+not been run. API 29 has been run on a stock phone only.
+
+## A patch level the property was rewritten to match
+
+The cross-source row compares the OS patch level in the attestation record
+with `ro.build.version.security_patch`. The spoofing modules now answer that
+comparison from the property's side. `JingMatrix/TEESimulator#327`, merged as
+`83f75fc` and shipped in `canary-77` on 2026-11-30, lets a profile set
+`applyProperties`: every id, patch level and OS release it presents is then
+written with `resetprop` into the properties the device already carries, so
+the property says what the record says and the comparison passes.
+
+That write comes from the simulator's daemon, after zygote is up, and the
+comment on `applyProfileProps` in `App.kt` states what it leaves behind:
+"This reaches getprop only. android.os.Build was loaded by zygote at boot, so
+apps keep seeing this device's values there." Reason 810 reads that
+difference as a property rewritten after boot. The cross-source row now reads
+it as well. Both OS arms are asked twice, of the live property and of
+`Build.VERSION.SECURITY_PATCH`, and a record that fails either question is a
+finding. When only the boot value disagrees the row says so: "attested OS
+patch level is newer than the one this device booted with, although the live
+property now agrees with it".
+
+On a genuine device the two sources are one. `Build.VERSION.SECURITY_PATCH`
+is `ro.build.version.security_patch` read once, when the runtime starts, and
+init refuses to set a `ro.` property a second time. The second question
+therefore repeats the first, and it can only give a different answer where
+the constant and the property differ, which is reason 810's own condition and
+has been silent on every stock device measured. No reason code is added and
+the row keeps its flag.
+
+### What defeats it
+
+- A rewrite from post-fs-data, before zygote starts. The constant and the
+  property then carry the same forged level. `MeowDump/Integrity-Box#30`,
+  merged 2026-11-19, works from that side: it copies whatever the properties
+  announce into the simulator's configuration, so where a module set them
+  early the record, the property and the constant all agree.
+- A zygote restart after the rewrite, or a build that reloads the Build
+  constants at fork.
+- A profile that moves only the vendor or the boot patch level. No Build
+  constant mirrors either, and the vendor property was unreadable to an app on
+  two of the three bench phones it was tried on.
+- Rewriting the constant by reflection inside this process.
+
+### What it has been measured on
+
+Measured 2026-12-06 on seven phones, five retail stock and two rooted with
+Magisk. The row flagged on none of them, and no verdict moved with the commit
+that added the second question. On the Huawei the comparison does not run at
+all, because its chain stops at the root gate described earlier.
+
+The finding side has not been produced on hardware. It needs a hardware chain
+anchored to Google beside a property rewritten after zygote started, which
+means a keybox and a spoofing module on a phone, and no phone on the bench may
+carry one. An emulator cannot stand in for it: its chain is software, and the
+arm is gated on a hardware chain. What holds the arm is its unit tests: seven
+cases over the two questions, and four mutations of the arm, each of which a
+test caught.
 
 ## Why the RKP provisioning era is not a detection
 
