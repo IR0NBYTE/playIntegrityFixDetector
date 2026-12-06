@@ -173,6 +173,7 @@ data class DetectionResult(
             moduleHash: ModuleHash.Status? = null,
             reasonCodes: List<Int> = emptyList(),
             rootUnrecognised: Boolean = false,
+            softwareRootUnderHardwareClaim: Boolean = false,
         ): List<DetectionResult> {
             val reasonsByFlag = ReasonCodes.describe(reasonCodes)
             return SPECS.map { spec ->
@@ -215,6 +216,19 @@ data class DetectionResult(
                         state = CheckState.UNVERIFIABLE,
                         detail = "The attestation chain verifies, but it ends in a root this " +
                             "build does not recognise, so nothing in the record was judged.",
+                    )
+
+                // The same standing as the row above, and the same rule about
+                // never softening a conviction.
+                spec.flag == DETECTION_ATTEST_ANOMALY && softwareRootUnderHardwareClaim &&
+                    !detected ->
+                    base.copy(
+                        state = CheckState.UNVERIFIABLE,
+                        detail = "The attestation chain verifies, but it ends in the AOSP " +
+                            "software attestation root although the record claims a secure " +
+                            "environment. A device whose secure environment was never given " +
+                            "a Google key reads this way, and so does a simulator with no " +
+                            "keybox, so nothing in the record was judged.",
                     )
 
                 else -> base

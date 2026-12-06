@@ -8,10 +8,13 @@ import java.security.cert.X509Certificate
 
 /**
  * Gate 3, the chain that is neither software nor anchored to a pinned Google
- * root. Only one shape is reported rather than convicted: a chain whose top is
- * a self-signed root this build does not recognise. A root Google adds with a
- * new key, or an OEM attesting to its own root, looks exactly like that, and
- * the project rule is that an unrecognised root must not read as a forgery.
+ * root. Two shapes are reported rather than convicted. One is a chain whose
+ * top is a self-signed root this build does not recognise: a root Google adds
+ * with a new key, or an OEM attesting to its own root, looks exactly like
+ * that, and the project rule is that an unrecognised root must not read as a
+ * forgery. The other is a chain that ends in the AOSP software root under a
+ * record claiming a secure environment, which a stock Huawei EVE-LX9 produced
+ * on 2026-12-06.
  */
 class KeyAttestationGateTest {
 
@@ -47,11 +50,54 @@ class KeyAttestationGateTest {
         assertTrue(reportOnly(listOf(leaf, cert("CN=batch"), oemRoot)))
     }
 
-    /** The AOSP software root under a record that does not say software stays 1203. */
+    private fun softwareRooted(chain: List<X509Certificate>) =
+        KeyAttestationProbe.unanchoredChainEndsInSoftwareRoot(chain, googleKeys, softwareKeys)
+
+    /**
+     * The AOSP software root under a record that does not say software is the
+     * second report-only shape. It is not the unrecognised one, so the two
+     * questions never both answer yes for one chain.
+     */
     @Test
-    fun anAospSoftwareRootUnderAHardwareClaimStaysAnAnomaly() {
+    fun anAospSoftwareRootUnderAHardwareClaimIsReportedNotConvicted() {
         val aosp = cert("CN=aosp instance", softwareKey, selfSigned = true)
         assertFalse(reportOnly(listOf(leaf, aosp)))
+        assertTrue(softwareRooted(listOf(leaf, aosp)))
+        // The shape the handset produced: leaf, intermediate, root.
+        assertTrue(softwareRooted(listOf(leaf, cert("CN=intermediate"), aosp)))
+    }
+
+    @Test
+    fun onlyTheAospRootItselfIsTheSecondShape() {
+        val oemRoot = cert("CN=some OEM root", selfSigned = true)
+        assertFalse("an unrecognised root is the other shape", softwareRooted(listOf(leaf, oemRoot)))
+        assertFalse(
+            "carrying the AOSP key without being its root",
+            softwareRooted(listOf(leaf, cert("CN=borrowed key", softwareKey))),
+        )
+        assertFalse(
+            "naming itself without verifying under its own key",
+            softwareRooted(
+                listOf(leaf, cert("CN=fake", softwareKey, selfSigned = true, verifies = false))
+            ),
+        )
+        assertFalse(
+            "a pinned Google root",
+            softwareRooted(listOf(leaf, cert("CN=google instance", googleKey, selfSigned = true))),
+        )
+        assertFalse(
+            "a lone certificate is the attested key, never a root",
+            softwareRooted(listOf(cert("CN=aosp instance", softwareKey, selfSigned = true))),
+        )
+        assertFalse(softwareRooted(emptyList()))
+    }
+
+    /** What is left for 1203: a chain that does not end in a root at all. */
+    @Test
+    fun aChainWithNoRootIsNeitherShape() {
+        val dangling = listOf(leaf, cert("CN=dangling intermediate"))
+        assertFalse(reportOnly(dangling))
+        assertFalse(softwareRooted(dangling))
     }
 
     @Test
@@ -115,6 +161,39 @@ class KeyAttestationGateTest {
     fun anUnrecognisedRootNeverSoftensADetectedRow() {
         val row = anomalyRow(DetectionResult.DETECTION_ATTEST_ANOMALY, rootUnrecognised = true)
         assertEquals(CheckState.DETECTED, row.state)
+    }
+
+    private fun softwareRootRow(bitmask: Int) =
+        DetectionResult.fromBitmask(bitmask, softwareRootUnderHardwareClaim = true)
+            .single { it.flag == DetectionResult.DETECTION_ATTEST_ANOMALY }
+
+    @Test
+    fun theSoftwareRootShapeRendersAsUnverifiableInItsOwnWords() {
+        val row = softwareRootRow(0)
+        assertEquals(CheckState.UNVERIFIABLE, row.state)
+        assertFalse(row.detected)
+        assertTrue(row.detail!!.contains("AOSP software attestation root"))
+        assertTrue(row.detail!!.contains("never given a Google key"))
+        assertTrue(row.detail!!.contains("nothing in the record was judged"))
+        assertFalse(row.detail!!.contains("does not recognise"))
+    }
+
+    @Test
+    fun theSoftwareRootShapeNeverSoftensADetectedRow() {
+        assertEquals(
+            CheckState.DETECTED,
+            softwareRootRow(DetectionResult.DETECTION_ATTEST_ANOMALY).state,
+        )
+    }
+
+    @Test
+    fun theSoftwareRootShapeTouchesNoOtherRow() {
+        val with = DetectionResult.fromBitmask(0, softwareRootUnderHardwareClaim = true)
+        val without = DetectionResult.fromBitmask(0)
+        assertEquals(
+            without.filter { it.flag != DetectionResult.DETECTION_ATTEST_ANOMALY },
+            with.filter { it.flag != DetectionResult.DETECTION_ATTEST_ANOMALY },
+        )
     }
 
     @Test

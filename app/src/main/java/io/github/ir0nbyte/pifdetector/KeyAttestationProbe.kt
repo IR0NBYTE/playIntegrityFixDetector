@@ -38,6 +38,14 @@ class KeyAttestationProbe {
          * Reported, never a finding: see [unanchoredChainIsReportOnly].
          */
         val rootUnrecognised: Boolean = false,
+        /**
+         * The chain verifies end to end and ends in the AOSP software
+         * attestation root, while the record claims a secure environment.
+         * Reported, never a finding: a stock handset whose secure environment
+         * was never given a Google key reads exactly this way. See
+         * [unanchoredChainEndsInSoftwareRoot].
+         */
+        val softwareRootUnderHardwareClaim: Boolean = false,
     )
 
     /**
@@ -94,23 +102,38 @@ class KeyAttestationProbe {
                 // this build has never seen is reported, not convicted. The
                 // pinned set is only as complete as the day it was assembled:
                 // a root Google adds with a new key, or an OEM that attests to
-                // its own root, must not read as a forgery. Every other shape
-                // (a known AOSP software root under a record that does not say
-                // software, a top that is not self-signed) stays 1203. A
+                // its own root, must not read as a forgery.
+                //
+                // The AOSP software root under a record that does not say
+                // software is reported too. It was convicted until a stock,
+                // locked Huawei EVE-LX9 produced it: no Google services, a
+                // Keymaster 3 secure environment that was never given a Google
+                // key and signs with the AOSP one while writing
+                // TRUSTED_ENVIRONMENT in the record. A simulator running on the
+                // AOSP keybox it ships with reads the same way, and nothing in
+                // the chain tells the two apart.
+                //
+                // What stays 1203 is a chain that does not end in a root at
+                // all: a top that is not self-signed, or a lone certificate. A
                 // keystore that does not echo the challenge it was given is a
-                // finding under any root, so the report-only shape still
-                // answers for 1204.
-                val reportOnly = unanchoredChainIsReportOnly(
-                    chain,
-                    AttestationAnalysis.anchorKeyEncodings(AttestationRoots.pinnedRoots),
-                    AttestationAnalysis.anchorKeyEncodings(SoftwareAttestationRoots.roots),
-                )
+                // finding under any root, so both report-only shapes still
+                // answer for 1204.
+                val googleKeys =
+                    AttestationAnalysis.anchorKeyEncodings(AttestationRoots.pinnedRoots)
+                val softwareKeys =
+                    AttestationAnalysis.anchorKeyEncodings(SoftwareAttestationRoots.roots)
+                val unrecognised = unanchoredChainIsReportOnly(chain, googleKeys, softwareKeys)
+                val softwareRooted = !unrecognised &&
+                    unanchoredChainEndsInSoftwareRoot(chain, googleKeys, softwareKeys)
+                val reportOnly = unrecognised || softwareRooted
                 val mismatched = reportOnly && AttestationAnalysis.challengeMismatch(
                     AttestationAnalysis.parseAttestationChallenge(extValue), attested.challenge
                 )
                 val reason = unanchoredChainReason(reportOnly, mismatched)
                     ?: return ProbeOutcome(
-                        0, RevocationStatus.NOT_EVALUATED, rootUnrecognised = true
+                        0, RevocationStatus.NOT_EVALUATED,
+                        rootUnrecognised = unrecognised,
+                        softwareRootUnderHardwareClaim = softwareRooted,
                     )
                 return anomaly(reason)
             }
@@ -341,9 +364,10 @@ class KeyAttestationProbe {
         /**
          * Root-hider arms that observe a structure in the mount table: a tmpfs
          * over a read-only system partition (901), a bind mount rooted under
-         * /adb (902), an overlay over /system (903), a tmpfs named after a root
-         * solution (905), and one of 901, 902 or 905 seen only from this app's
-         * own isolated helper process (906). These alone drive reason 1205.
+         * /adb (902), an overlay over /system with a writable layer (903), a
+         * tmpfs named after a root solution (905), and one of 901, 902 or 905
+         * seen only from this app's own isolated helper process (906). These
+         * alone drive reason 1205.
          */
         val STRUCTURAL_ROOT_HIDER_REASONS: Set<Int> = setOf(901, 902, 903, 905, 906)
 
@@ -397,7 +421,36 @@ class KeyAttestationProbe {
         }
 
         /**
-         * Gate 3's outcome once [unanchoredChainIsReportOnly] has been decided.
+         * Gate 3's second report-only shape, called under the same conditions.
+         *
+         * True only when the top certificate IS an AOSP software attestation
+         * root, by [CompanionAlgorithmCheck.classifyRoot], and is self-signed.
+         * The record under it does not say software, or the gate would not
+         * have been reached. A one-element chain never qualifies.
+         *
+         * Measured on a stock Huawei EVE-LX9 on 2026-12-06, for an EC and an
+         * RSA key alike: a three certificate chain ending in the AOSP root,
+         * attestation version 2, both security levels TRUSTED_ENVIRONMENT, and
+         * a root of trust in the hardware-enforced list saying locked and
+         * verified. The AOSP attestation keys are public, so a simulator can
+         * produce the same chain and this function cannot tell which it has.
+         */
+        internal fun unanchoredChainEndsInSoftwareRoot(
+            chain: List<X509Certificate>,
+            googleAnchorKeys: Set<List<Byte>>,
+            softwareAnchorKeys: Set<List<Byte>>,
+        ): Boolean {
+            if (chain.size < 2) return false
+            val top = chain.last()
+            val origin = CompanionAlgorithmCheck.classifyRoot(
+                top, googleAnchorKeys, softwareAnchorKeys
+            )
+            if (origin != CompanionAlgorithmCheck.RootOrigin.AOSP_SOFTWARE) return false
+            return isSelfSigned(top)
+        }
+
+        /**
+         * Gate 3's outcome once the two report-only shapes have been decided.
          * Null means report only. A chain that is not report-only stays 1203. A
          * report-only chain whose record does not echo the challenge it was
          * given is 1204: that needs no trusted root to be a finding.

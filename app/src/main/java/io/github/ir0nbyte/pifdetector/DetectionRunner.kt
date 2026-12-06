@@ -35,6 +35,13 @@ data class DetectionReport(
      */
     val rootUnrecognised: Boolean = false,
 
+    /**
+     * The passive chain verified and ended in the AOSP software attestation
+     * root under a record claiming a secure environment. Also renders the Key
+     * Attestation row as unverifiable, with its own wording.
+     */
+    val softwareRootUnderHardwareClaim: Boolean = false,
+
     /** What the device claimed to be during this run, for the report header. */
     val presentation: DeviceIdentity.Presentation = DeviceIdentity.UNKNOWN,
 )
@@ -82,11 +89,14 @@ class DetectionRunner {
                 onlineRefreshEnabled, appContext, facts, presentation,
             )
 
-            // An unrecognised root is the same observation the active probe's
-            // own unanchored arm would convict, so it counts as already
-            // explained rather than as a clean passive run.
+            // An unrecognised root, or the AOSP software root under a hardware
+            // claim, is the same observation the active probe's own unanchored
+            // arm would convict, so it counts as already explained rather than
+            // as a clean passive run.
             val active = activeAttestationProbe.probe(
-                passive.mask != 0 || passive.rootUnrecognised, presentation
+                passive.mask != 0 || passive.rootUnrecognised ||
+                    passive.softwareRootUnderHardwareClaim,
+                presentation,
             )
             val boundary = boundaryProbe.probe()
             val identity = identityProbe.probe()
@@ -107,6 +117,7 @@ class DetectionRunner {
                     identity.reasons + strongBox.reasons + companionAlgorithm.reasons,
                 presentation = presentation,
                 rootUnrecognised = passive.rootUnrecognised,
+                softwareRootUnderHardwareClaim = passive.softwareRootUnderHardwareClaim,
             )
             mainHandler.post {
                 if (!cancelled.get()) onResult(report)
