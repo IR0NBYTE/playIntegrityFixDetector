@@ -2756,22 +2756,47 @@ static bool detectCodeIntegrity() {
 }
 
 /*
- * True when this one mountinfo record says an overlay is mounted at /system or
- * under it.
+ * Reason 903: an overlay over /system that draws on something other than a
+ * read-only system image.
  *
- * Kept as a pure function over one line so the fixtures in nativeSelfTest can
- * drive it, the same shape as classifyMountLine and classifyPropertyAreaLine.
+ * The rule used to be the bare observation, an overlay mounted at /system or
+ * under it. A stock, locked Huawei EVE-LX9 makes that observation three times
+ * over, because EMUI lays its regional partition over the product
+ * directories:
  *
- * It replaces two unanchored strstr calls over the whole record. Those did not
- * require the two words to be related: "overlay" in the root field and
- * "/system" inside a mount source such as /dev/block/by-name/system were
- * enough to convict, and reason 903 then told the user an overlay was mounted
- * over /system when no such record had been read. Both halves now come from
- * the field they belong to, the mount point and the filesystem type.
+ *     /system/product/priv-app  overlay
+ *         ro,seclabel,lowerdir=/preas/priv-app:/system/product/priv-app
+ *
+ * and /preas is an erofs image on a device-mapper node like every other
+ * partition on that phone. What a root solution adds differs in one respect
+ * the record shows: one of its layers lives somewhere that can be written. So
+ * an overlay over /system is a finding only when it has an upper directory,
+ * or when one of its lower layers lies on a mount that is not a read-only
+ * image on a block device.
+ *
+ * Anything this code cannot read cleanly is left alone: a record with no
+ * layer list, a layer that is not an absolute path or that carries an escape,
+ * a layer no mount in the table covers, a table that was cut short.
+ *
+ * Kept as pure functions over parsed records so the fixtures in
+ * nativeSelfTest can drive them, the same shape as classifyMountLine and
+ * classifyPropertyAreaLine. The record parser reads each value from the field
+ * it belongs to. An earlier version used two unanchored strstr calls over the
+ * whole record, and "overlay" in the root field with "/system" inside a mount
+ * source such as /dev/block/by-name/system was enough to convict.
  */
-static bool classifyOverlayLine(const std::string& line) {
+struct MountRecord {
+    bool valid = false;
+    unsigned long devMajor = 0;
+    std::string mountPoint;
+    std::string fsType;
+    std::string superOptions;
+};
+
+static MountRecord parseMountRecord(const std::string& line) {
+    MountRecord r;
     const std::vector<std::string> f = splitMountFields(line);
-    if (f.size() < 10) return false;
+    if (f.size() < 10) return r;
 
     // The optional-field count varies, so the separator is scanned for rather
     // than indexed, exactly as classifyMountLine does.
@@ -2779,12 +2804,166 @@ static bool classifyOverlayLine(const std::string& line) {
     for (std::size_t i = 6; i < f.size(); i++) {
         if (f[i] == "-") { sep = i; break; }
     }
-    if (sep == 0 || sep + 1 >= f.size()) return false;
+    // Filesystem type, source and superblock options follow the separator.
+    if (sep == 0 || sep + 3 >= f.size()) return r;
 
-    const std::string& fsType = f[sep + 1];
-    if (fsType != "overlay" && fsType != "overlayfs") return false;
+    const std::string& dev = f[2];
+    const std::size_t colon = dev.find(':');
+    if (colon == std::string::npos || colon == 0 || colon > 9) return r;
+    for (std::size_t i = 0; i < colon; i++) {
+        if (!std::isdigit(static_cast<unsigned char>(dev[i]))) return r;
+    }
 
-    return pathIsUnder(f[4], "/system");
+    r.devMajor = std::strtoul(dev.substr(0, colon).c_str(), nullptr, 10);
+    r.mountPoint = f[4];
+    r.fsType = f[sep + 1];
+    r.superOptions = f[sep + 3];
+    r.valid = true;
+    return r;
+}
+
+static bool isOverlayType(const std::string& fsType) {
+    return fsType == "overlay" || fsType == "overlayfs";
+}
+
+static bool superblockIsReadOnly(const std::string& superOptions) {
+    std::size_t start = 0;
+    while (start <= superOptions.size()) {
+        std::size_t end = superOptions.find(',', start);
+        if (end == std::string::npos) end = superOptions.size();
+        if (end - start == 2 && superOptions.compare(start, 2, "ro") == 0) return true;
+        start = end + 1;
+    }
+    return false;
+}
+
+/*
+ * A read-only image on a real block device. Major 0 is every filesystem with
+ * no device behind it, tmpfs among them. Major 7 is the loop driver, which
+ * makes a device out of a file, and the file can sit on a writable partition.
+ */
+static bool isSealedImage(const MountRecord& m) {
+    if (!m.valid) return false;
+    if (m.devMajor == 0 || m.devMajor == 7) return false;
+    return superblockIsReadOnly(m.superOptions);
+}
+
+struct OverlayLayers {
+    bool hasUpper = false;
+    // False when a layer could not be used as a path, or none was listed.
+    bool complete = false;
+    std::vector<std::string> lower;
+};
+
+/*
+ * The layer list of one overlay, from its superblock options. A path with a
+ * comma, a colon or a space in it reaches this field escaped with a
+ * backslash, so the separators below are always separators; a layer that
+ * carries a backslash is set aside rather than decoded.
+ *
+ * lowerdir joins its layers with a colon, and a double colon before a
+ * data-only layer. Kernels from 6.8 can list them one option each, as
+ * lowerdir+ and datadir+.
+ */
+static OverlayLayers parseOverlayLayers(const std::string& superOptions) {
+    OverlayLayers out;
+    bool unusable = false;
+    std::size_t start = 0;
+    while (start <= superOptions.size()) {
+        std::size_t end = superOptions.find(',', start);
+        if (end == std::string::npos) end = superOptions.size();
+        const std::string opt = superOptions.substr(start, end - start);
+        start = end + 1;
+
+        const std::size_t eq = opt.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string key = opt.substr(0, eq);
+        const std::string value = opt.substr(eq + 1);
+
+        if (key == "upperdir" || key == "workdir") {
+            out.hasUpper = true;
+            continue;
+        }
+        if (key != "lowerdir" && key != "lowerdir+" && key != "datadir+") continue;
+
+        std::size_t ls = 0;
+        while (ls <= value.size()) {
+            std::size_t le = value.find(':', ls);
+            if (le == std::string::npos) le = value.size();
+            const std::string layer = value.substr(ls, le - ls);
+            ls = le + 1;
+            if (layer.empty()) continue;
+            if (layer[0] != '/' || layer.find('\\') != std::string::npos) {
+                unusable = true;
+                continue;
+            }
+            out.lower.push_back(layer);
+        }
+    }
+    out.complete = !unusable && !out.lower.empty();
+    return out;
+}
+
+static bool mountCoversPath(const std::string& mountPoint, const std::string& path) {
+    if (mountPoint == "/") return !path.empty() && path[0] == '/';
+    return pathIsUnder(path, mountPoint);
+}
+
+/*
+ * The mount a path lies on: the longest mount point that is the path or an
+ * ancestor of it, and among equals the later record, since a later mount
+ * covers an earlier one.
+ *
+ * Overlay mounts are passed over. A layer names a directory as it stood
+ * before an overlay was laid on it, and the commonest layer of all is the
+ * overlay's own mount point.
+ */
+static const MountRecord* coveringMount(const std::string& path,
+                                        const std::vector<MountRecord>& table) {
+    const MountRecord* best = nullptr;
+    for (const auto& m : table) {
+        if (!m.valid || isOverlayType(m.fsType)) continue;
+        if (!mountCoversPath(m.mountPoint, path)) continue;
+        if (best == nullptr || m.mountPoint.size() >= best->mountPoint.size()) best = &m;
+    }
+    return best;
+}
+
+enum class OverlayVerdict { NotOverSystem, Sealed, Unreadable, WritableLayer };
+
+static OverlayVerdict judgeSystemOverlay(const MountRecord& overlay,
+                                         const std::vector<MountRecord>& table) {
+    if (!overlay.valid || !isOverlayType(overlay.fsType)) return OverlayVerdict::NotOverSystem;
+    if (!pathIsUnder(overlay.mountPoint, "/system")) return OverlayVerdict::NotOverSystem;
+
+    const OverlayLayers layers = parseOverlayLayers(overlay.superOptions);
+    if (layers.hasUpper) return OverlayVerdict::WritableLayer;
+
+    // One layer on something writable is enough, whatever the others are.
+    bool unresolved = false;
+    for (const auto& layer : layers.lower) {
+        const MountRecord* m = coveringMount(layer, table);
+        if (m == nullptr) { unresolved = true; continue; }
+        if (!isSealedImage(*m)) return OverlayVerdict::WritableLayer;
+    }
+    if (!layers.complete || unresolved) return OverlayVerdict::Unreadable;
+    return OverlayVerdict::Sealed;
+}
+
+static bool tableHasWritableSystemOverlay(const std::vector<MountRecord>& table) {
+    for (const auto& m : table) {
+        if (judgeSystemOverlay(m, table) == OverlayVerdict::WritableLayer) return true;
+    }
+    return false;
+}
+
+static std::vector<MountRecord> parseMountTable(const std::vector<std::string>& lines) {
+    std::vector<MountRecord> table;
+    for (const auto& line : lines) {
+        MountRecord r = parseMountRecord(line);
+        if (r.valid) table.push_back(std::move(r));
+    }
+    return table;
 }
 
 static bool detectOverlayFS() {
@@ -2793,24 +2972,38 @@ static bool detectOverlayFS() {
     if (!mountinfo.isOpen()) return false;
 
     /*
-     * Read whole records only. The old version used a 1024 byte buffer with no
-     * join, so a longer record was split and each fragment tested on its own,
-     * which is how a field could appear to sit in a column it does not.
+     * The whole table is read before any overlay is judged, because a layer is
+     * resolved against the other mounts. Whole records only: a record longer
+     * than the buffer is dropped rather than split, since a fragment tested on
+     * its own is how a field once appeared to sit in a column it does not.
      */
+    std::vector<std::string> lines;
     char buf[4096];
     bool skipRemainder = false;
     procread::Budget budget;
     while (fgets(buf, sizeof(buf), mountinfo)) {
-        if (!budget.take(strlen(buf))) break;
+        // A table that was cut short cannot say what a layer lies on.
+        if (!budget.take(strlen(buf))) return false;
         const bool complete = (std::strchr(buf, '\n') != nullptr);
         if (skipRemainder) {
             skipRemainder = !complete;
             continue;
         }
         if (!complete) { skipRemainder = true; continue; }
-        if (classifyOverlayLine(buf)) return true;
+        lines.emplace_back(buf);
     }
-    return false;
+
+    const std::vector<MountRecord> table = parseMountTable(lines);
+    // Said here and not in the pure function, which the self test also drives.
+    for (const auto& m : table) {
+        const OverlayVerdict v = judgeSystemOverlay(m, table);
+        if (v == OverlayVerdict::NotOverSystem) continue;
+        LOGD("overlay over system at %s: %s", m.mountPoint.c_str(),
+             v == OverlayVerdict::WritableLayer ? "a layer is writable"
+             : v == OverlayVerdict::Sealed ? "every layer is a read-only image, silent"
+             : "layers not readable, silent");
+    }
+    return tableHasWritableSystemOverlay(table);
 }
 
 static bool detectRWXMappings() {
@@ -4196,44 +4389,212 @@ nativeSelfTestImpl(JNIEnv *, jobject) {
     }
 
     /*
-     * The overlay rule, driven over records rather than over this device's own
-     * table, because the handset it was written against has no overlay at all
-     * and so witnesses neither answer.
+     * The overlay rule, driven over whole tables, because an overlay is judged
+     * by where its layers lie and it takes the other mounts to answer that.
+     *
+     * The first table is real: the root, /dev, /data, /preas and the three
+     * overlays as an app process read them on a stock, locked Huawei EVE-LX9
+     * on 2026-12-06. The old rule convicted that phone. The rest are that
+     * table with one thing changed, plus the shapes the parser must refuse.
      */
-    struct OverlayCase {
-        const char* line;
+    static const char* const kRootImage =
+        "3725 3724 253:6 / / ro,relatime master:1 - erofs /dev/block/dm-6 "
+        "ro,seclabel,user_xattr,lz4asm";
+    static const char* const kDevTmpfs =
+        "3726 3725 0:19 / /dev rw,nosuid,relatime master:2 - tmpfs tmpfs "
+        "rw,seclabel,size=1863372k,nr_inodes=465843,mode=755";
+    static const char* const kDataRw =
+        "3792 3725 259:54 / /data rw,nosuid,nodev,noatime master:37 - f2fs "
+        "/dev/block/by-name/userdata rw,seclabel,background_gc=on,discard";
+    static const char* const kPreasImage =
+        "3794 3725 253:14 / /preas ro,relatime master:38 - erofs /dev/block/dm-14 "
+        "ro,seclabel,user_xattr,lz4asm";
+
+    struct OverlayTableCase {
+        const char* name;
+        std::vector<const char*> lines;
         bool expected;
     };
-    static const OverlayCase kOverlayCases[] = {
-        {"200 40 0:60 / /system ro,relatime shared:3 - overlay overlay "
-         "ro,seclabel,lowerdir=/system,upperdir=/cache/overlay/system/upper", true},
-        {"201 40 0:61 / /system/bin ro,relatime - overlay overlay ro,seclabel", true},
-        {"202 40 0:61 / /system ro,relatime - overlayfs overlay ro,seclabel", true},
+    const std::vector<OverlayTableCase> overlayCases = {
+        {"stock EMUI regional overlays",
+         {kRootImage, kDevTmpfs, kDataRw, kPreasImage,
+          "3796 3725 0:39 / /system/product/priv-app ro,relatime master:41 - overlay overlay "
+          "ro,seclabel,lowerdir=/preas/priv-app:/system/product/priv-app",
+          "3797 3725 0:40 / /system/product/app ro,relatime master:42 - overlay overlay "
+          "ro,seclabel,lowerdir=/preas/app:/system/product/app",
+          "3798 3725 0:41 / /system/product/etc/permissions ro,relatime master:43 - overlay "
+          "overlay ro,seclabel,lowerdir=/preas/oversea/permissions:"
+          "/system/product/etc/permissions"},
+         false},
 
-        // The shape the old two-strstr version convicted on: "overlay" in the
+        {"a layer under /data",
+         {kRootImage, kDevTmpfs, kDataRw, kPreasImage,
+          "3796 3725 0:39 / /system/product/app ro,relatime master:41 - overlay KSU "
+          "ro,seclabel,lowerdir=/data/adb/modules/x/system/product/app:/system/product/app"},
+         true},
+
+        {"a layer on a tmpfs",
+         {kRootImage, kDevTmpfs, kDataRw,
+          "3796 3725 0:39 / /system/bin ro,relatime master:41 - overlay overlay "
+          "ro,seclabel,lowerdir=/dev/k3x/system/bin:/system/bin"},
+         true},
+
+        {"an upper directory",
+         {kRootImage, kDevTmpfs, kDataRw,
+          "200 40 0:60 / /system ro,relatime shared:3 - overlay overlay "
+          "rw,seclabel,lowerdir=/system,upperdir=/cache/overlay/system/upper,"
+          "workdir=/cache/overlay/system/work"},
+         true},
+
+        {"an upper directory needs no table",
+         {"200 40 0:60 / /system ro,relatime shared:3 - overlay overlay "
+          "ro,seclabel,lowerdir=/system,upperdir=/cache/overlay/system/upper"},
+         true},
+
+        {"a layer on a loop device",
+         {kRootImage, kDevTmpfs, kDataRw,
+          "3800 3725 7:48 / /mnt/img ro,relatime master:50 - ext4 /dev/block/loop12 ro,seclabel",
+          "3796 3725 0:39 / /system/app ro,relatime master:41 - overlay overlay "
+          "ro,seclabel,lowerdir=/mnt/img/system/app:/system/app"},
+         true},
+
+        {"a read-only tmpfs is still not an image",
+         {kRootImage, kDataRw,
+          "3726 3725 0:19 / /dev ro,nosuid,relatime master:2 - tmpfs tmpfs ro,seclabel,mode=755",
+          "3796 3725 0:39 / /system/bin ro,relatime master:41 - overlay overlay "
+          "ro,seclabel,lowerdir=/dev/k3x/system/bin:/system/bin"},
+         true},
+
+        {"layers listed one option each, sealed",
+         {kRootImage, kDevTmpfs, kDataRw, kPreasImage,
+          "3796 3725 0:39 / /system/product/app ro,relatime master:41 - overlay overlay "
+          "ro,seclabel,lowerdir+=/preas/app,lowerdir+=/system/product/app"},
+         false},
+
+        {"layers listed one option each, one under /data",
+         {kRootImage, kDevTmpfs, kDataRw, kPreasImage,
+          "3796 3725 0:39 / /system/product/app ro,relatime master:41 - overlay overlay "
+          "ro,seclabel,lowerdir+=/data/adb/x,lowerdir+=/system/product/app"},
+         true},
+
+        {"a data-only layer after a double colon, sealed",
+         {kRootImage, kDevTmpfs, kDataRw, kPreasImage,
+          "3796 3725 0:39 / /system/product/app ro,relatime master:41 - overlay overlay "
+          "ro,seclabel,lowerdir=/preas/app:/system/product/app::/preas/blobs"},
+         false},
+
+        {"no layer list at all",
+         {kRootImage, kDevTmpfs, kDataRw,
+          "201 40 0:61 / /system/bin ro,relatime - overlay overlay ro,seclabel",
+          "202 40 0:61 / /system ro,relatime - overlayfs overlay ro,seclabel"},
+         false},
+
+        {"an escaped layer is set aside",
+         {kRootImage, kDevTmpfs, kDataRw,
+          "3796 3725 0:39 / /system/app ro,relatime master:41 - overlay overlay "
+          "ro,seclabel,lowerdir=/pre\\040as/app:/system/app"},
+         false},
+
+        {"an escaped layer does not hide a writable one",
+         {kRootImage, kDevTmpfs, kDataRw,
+          "3796 3725 0:39 / /system/app ro,relatime master:41 - overlay overlay "
+          "ro,seclabel,lowerdir=/pre\\040as/app:/data/adb/x:/system/app"},
+         true},
+
+        {"a relative layer is set aside",
+         {kRootImage, kDevTmpfs, kDataRw,
+          "3796 3725 0:39 / /system/app ro,relatime master:41 - overlay overlay "
+          "ro,seclabel,lowerdir=preas/app:/system/app"},
+         false},
+
+        {"no mount covers the layers",
+         {kDataRw,
+          "3796 3725 0:39 / /system/app ro,relatime master:41 - overlay overlay "
+          "ro,seclabel,lowerdir=/preas/app:/system/app"},
+         false},
+
+        {"a root that is not an image",
+         {"1 0 0:1 / / rw,relatime - rootfs rootfs rw,seclabel",
+          "3796 3725 0:39 / /system/app ro,relatime master:41 - overlay overlay "
+          "ro,seclabel,lowerdir=/layers/app"},
+         true},
+
+        // A sibling partition, which must not read as being under /system,
+        // whatever its layers are.
+        {"an overlay over /system_ext",
+         {kRootImage, kDevTmpfs, kDataRw,
+          "50 40 0:62 / /system_ext ro,relatime shared:9 - overlay overlay "
+          "ro,seclabel,lowerdir=/data/adb/x:/system_ext"},
+         false},
+
+        // The shape the two-strstr version convicted on: "overlay" in the
         // root field, "/system" inside the mount source, and no overlay mount.
-        {"123 45 253:0 /overlay /mnt/scratch ro,relatime shared:2 - erofs "
-         "/dev/block/by-name/system ro,seclabel", false},
-
-        // A sibling partition, which must not read as being under /system.
-        {"50 40 253:3 / /system_ext ro,relatime shared:9 - overlay overlay "
-         "ro,seclabel", false},
+        {"overlay only as a word",
+         {kRootImage,
+          "123 45 253:0 /overlay /mnt/scratch ro,relatime shared:2 - erofs "
+          "/dev/block/by-name/system ro,seclabel"},
+         false},
 
         // Both real records off the SM-A065F: the stock system mount, and the
         // tmpfs a module laid over a system path, which is rule 901 and not
         // this one.
-        {"50 40 253:3 / /system_ext ro,relatime shared:9 - erofs "
-         "/dev/block/dm-3 ro,seclabel,user_xattr,acl", false},
-        {"488 40 0:22 /system/etc/security/cacerts /system/etc/security/cacerts "
-         "ro,relatime shared:16 - tmpfs magisk rw,seclabel,mode=755", false},
+        {"no overlay in the table",
+         {"50 40 253:3 / /system_ext ro,relatime shared:9 - erofs "
+          "/dev/block/dm-3 ro,seclabel,user_xattr,acl",
+          "488 40 0:22 /system/etc/security/cacerts /system/etc/security/cacerts "
+          "ro,relatime shared:16 - tmpfs magisk rw,seclabel,mode=755",
+          "35 1 253:0 / / ro,relatime shared:1 - erofs /dev/block/dm-0 ro"},
+         false},
 
-        {"35 1 253:0 / / ro,relatime shared:1 - erofs /dev/block/dm-0 ro", false},
-        {"a mountinfo line this is not", false},
-        {"", false},
+        {"not a mount table", {"a mountinfo line this is not", ""}, false},
+        {"an empty table", {}, false},
     };
-    for (const auto& c : kOverlayCases) {
-        if (classifyOverlayLine(c.line) != c.expected) {
-            LOGD("classifyOverlayLine wrong for '%s'", c.line);
+    for (const auto& c : overlayCases) {
+        std::vector<std::string> lines(c.lines.begin(), c.lines.end());
+        if (tableHasWritableSystemOverlay(parseMountTable(lines)) != c.expected) {
+            LOGD("overlay rule wrong for case '%s'", c.name);
+            failures++;
+        }
+    }
+
+    // The pieces the rule is built from, each on its own.
+    {
+        const MountRecord root = parseMountRecord(kRootImage);
+        const MountRecord data = parseMountRecord(kDataRw);
+        const MountRecord dev = parseMountRecord(kDevTmpfs);
+        if (!root.valid || root.devMajor != 253 || root.mountPoint != "/" ||
+            root.fsType != "erofs" || !isSealedImage(root)) {
+            LOGD("parseMountRecord wrong for the root image");
+            failures++;
+        }
+        if (isSealedImage(data) || isSealedImage(dev)) {
+            LOGD("a writable mount read as a sealed image");
+            failures++;
+        }
+        // "ro" has to be an option, not part of one.
+        if (superblockIsReadOnly("rw,errors=remount-ro") ||
+            superblockIsReadOnly("rw,seclabel,nobarrier") ||
+            !superblockIsReadOnly("seclabel,ro") || !superblockIsReadOnly("ro")) {
+            LOGD("superblockIsReadOnly wrong");
+            failures++;
+        }
+        const std::vector<MountRecord> table = {root, dev, data,
+                                                parseMountRecord(kPreasImage)};
+        const MountRecord* onPreas = coveringMount("/preas/priv-app", table);
+        const MountRecord* onRoot = coveringMount("/system/product/app", table);
+        const MountRecord* onData = coveringMount("/data/adb/modules/x", table);
+        // /preasx is not under /preas.
+        const MountRecord* sibling = coveringMount("/preasx/app", table);
+        if (onPreas == nullptr || onPreas->mountPoint != "/preas" ||
+            onRoot == nullptr || onRoot->mountPoint != "/" ||
+            onData == nullptr || onData->mountPoint != "/data" ||
+            sibling == nullptr || sibling->mountPoint != "/") {
+            LOGD("coveringMount wrong");
+            failures++;
+        }
+        if (parseMountRecord("3796 3725 x:39 / /system/app ro - overlay overlay ro").valid ||
+            parseMountRecord("3796 3725 0:39 / /system/app ro - overlay overlay").valid) {
+            LOGD("parseMountRecord accepted a malformed record");
             failures++;
         }
     }
