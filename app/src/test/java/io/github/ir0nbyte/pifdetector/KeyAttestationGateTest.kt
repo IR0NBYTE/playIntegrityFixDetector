@@ -196,6 +196,32 @@ class KeyAttestationGateTest {
         )
     }
 
+    /**
+     * The card a stock phone of this shape shows. The probe returns from the
+     * root gate with every verdict at its default, so this builds the rows
+     * from exactly that outcome: nothing is a finding, and the key attestation
+     * row and the revocation row are all a reader is asked to review.
+     */
+    @Test
+    fun theSoftwareRootShapeLeavesTwoRowsToReviewAndNoFinding() {
+        val outcome = KeyAttestationProbe.ProbeOutcome(
+            0, RevocationStatus.NOT_EVALUATED, softwareRootUnderHardwareClaim = true,
+        )
+        val rows = DetectionResult.fromBitmask(
+            outcome.mask, outcome.revocation, outcome.crossSource, outcome.validity,
+            outcome.versions, outcome.shape, outcome.moduleHash, outcome.reasons,
+            outcome.rootUnrecognised, outcome.softwareRootUnderHardwareClaim,
+        )
+        assertTrue(rows.none { it.state.isFinding })
+        assertEquals(
+            setOf(
+                DetectionResult.DETECTION_ATTEST_ANOMALY,
+                DetectionResult.DETECTION_ATTEST_REVOKED,
+            ),
+            rows.filter { it.state.needsReview }.map { it.flag }.toSet(),
+        )
+    }
+
     @Test
     fun withoutTheFlagTheRowIsUnchanged() {
         assertEquals(CheckState.CLEAN, anomalyRow(0, rootUnrecognised = false).state)
