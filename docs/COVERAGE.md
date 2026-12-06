@@ -529,9 +529,8 @@ properties.
 
 **This arm has not been measured on a stock Samsung**, and the 15500 unreachable
 bytes on the rooted one have no identified author. Attributing them, or
-measuring a stock handset from the same family, is the open question, and it is
-recorded as the top lead in the watch state. If a stock device is ever found to
-trip this, the gate is one condition and the arm should be demoted to reported
+measuring a stock handset from the same family, is the open question and the top open
+lead. If a stock device is ever found to trip this, the gate is one condition and the arm should be demoted to reported
 rather than deleted.
 
 ## Why the attestation anomaly bit had nothing to say
@@ -930,8 +929,8 @@ engine on it returns `MASK=0x14 REASONS=[305, 506]` and neither 808, 809 nor 905
 is among them. The two codes it does return predate this work and are the image
 being userdebug: it ships an `su` binary and reports an unlocked bootloader.
 
-A retail stock witness is still owed and is recorded in the watch state. The
-phone station's Pixel 7a, SM-G780G and moto g04 are where it comes from.
+A retail stock witness is still owed. The phone station's Pixel 7a, SM-G780G
+and moto g04 are where it comes from.
 
 ### The layout that used to refuse, and why it no longer does
 

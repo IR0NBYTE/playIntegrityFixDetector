@@ -172,10 +172,10 @@ measured, which is the result those rows were built to produce.
 
 ## Outcome (3.1, 2026-10-19)
 
-Neither arm in 3.1 came off the D list. Both came from the daily watch on the
-module repositories, which is a different pipeline: the D list asks what the
-detector should check next, and the watch asks what the other side shipped this
-week. Both are recorded here because the two arms change what the flags in
+Neither arm in 3.1 came off the D list. Both came from following the module
+repositories, which is a different source: the D list asks what the detector
+should check next, and the upstream commits show what the other side shipped
+this week. Both are recorded here because the two arms change what the flags in
 COVERAGE.md observe.
 
 | Item | Outcome | Evidence |
@@ -222,8 +222,8 @@ The reason table goes from 51 codes to 52.
 ## Outcome (3.3, 2026-11-12)
 
 Mostly a release about being wrong less. Two independent reviews of the code
-were run beside the usual watch, and what they found outweighs what the watch
-did.
+were run beside the usual pass over the module repositories, and what they
+found outweighs what that pass did.
 
 | Item | Outcome | Evidence |
 |---|---|---|
@@ -256,7 +256,11 @@ the Java layer inside this process.
 
 The reason table goes from 52 codes to 74.
 
-## Since 3.3
+## Outcome (3.4, 2026-12-06)
+
+This one came from the bench more than from upstream. It grew from three
+phones to seven, and a stock Huawei with no Google services showed that two
+reasons were accusing a genuine device.
 
 | Item | Outcome | Evidence |
 |---|---|---|
@@ -267,7 +271,7 @@ The reason table goes from 52 codes to 74.
 | Cross-source OS patch level, asked of the level the device booted with | Landed, **unit tests only** | `JingMatrix/TEESimulator#327` (merged as `83f75fc`, shipped in `canary-77` on 2026-11-30) lets a profile write the patch levels it presents into the live properties with `resetprop`, after zygote is up, so the comparison against `ro.build.version.security_patch` passes. Its own comment says the write "reaches getprop only". Both OS patch arms are now asked of the live property and of `Build.VERSION.SECURITY_PATCH`, and a record that fails either is a finding, worded to say which. On a genuine device the two are one value, so the second question can only differ where reason 810 already fires. No reason code is added. Silent on all seven phones on 2026-12-06. No hardware positive: it needs a keybox and a spoofing module on a phone. Defeated by a rewrite before zygote starts, which is what `MeowDump/Integrity-Box#30` (merged 2026-11-19) leads to |
 | Reason 906 under KernelSU with NeoZygisk | Limit **documented**, read from source | NeoZygisk asks its daemon about an app zygote's isolated uid. Under Magisk that lookup finds no package and the app zygote keeps its mounts, which is the leak 906 reads (`JingMatrix/NeoZygisk#183`). Under KernelSU the kernel answers "unmount" for any uid with no profile, so the app zygote is reverted and 906 has nothing to see. Not run: read from NeoZygisk at `cc0bbba` and the KernelSU allowlist. 906 was measured again on 2026-12-06 on seven phones, including API 29 and a 32-bit process: the child reports nothing on five retail phones and 901, 905 on two rooted ones |
 
-The reason table goes from 74 codes to 76. The 2026-12-06 changes add none.
+The reason table goes from 74 codes to 76.
 
 ## Sequencing
 
