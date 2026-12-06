@@ -226,7 +226,7 @@ object ReasonCodes {
         Reason(902, DetectionResult.DETECTION_ROOT_HIDER,
             "A bind mount is rooted under /adb on the userdata device"),
         Reason(903, DetectionResult.DETECTION_ROOT_HIDER,
-            "An overlay is mounted over /system"),
+            "An overlay over /system draws on a layer that is not a read-only system image"),
         Reason(904, DetectionResult.DETECTION_ROOT_HIDER,
             "More read-write-execute anonymous mappings than ART alone explains"),
     )
