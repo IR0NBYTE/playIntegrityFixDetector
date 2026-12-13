@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="PIF Detector">
+  <rect width="512" height="512" rx="112" fill="#2A1052"/>
+  <g transform="translate(255.19 253.18) rotate(-16) scale(0.9044)">
+    <g fill="none" stroke-linecap="round">
+      <path d="M-78.43,-125.51 L-107.04,-171.31" stroke="#3DDC84" stroke-width="24"/>
+      <path d="M78.43,-125.51 L107.04,-171.31" stroke="#3DDC84" stroke-width="24"/>
+      <path d="M-157,0 A157,157 0 0 1 157,0 A5,5 0 0 1 152,5 H-152 A5,5 0 0 1 -157,0 Z M-87,-66 A19,19 0 1 0 -49,-66 A19,19 0 1 0 -87,-66 Z M49,-66 A19,19 0 1 0 87,-66 A19,19 0 1 0 49,-66 Z" fill="#3DDC84" fill-rule="evenodd"/>
+      <path d="M-115,34 V56 A143,143 0 0 0 171,56 V34" stroke="#FFB020" stroke-width="28"/>
+      <path d="M-67,34 V56 A95,95 0 0 0 123,56 V34" stroke="#FFB020" stroke-width="28"/>
+      <path d="M-19,34 V56 A47,47 0 0 0 75,56 V34" stroke="#FFB020" stroke-width="28"/>
+      <path d="M28,34 V56" stroke="#FFB020" stroke-width="28"/>
+    </g>
+  </g>
+</svg>
