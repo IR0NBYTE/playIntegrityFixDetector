@@ -29,6 +29,8 @@
 #include <sys/mman.h>
 #include <sys/uio.h>
 #include <time.h>
+#include <signal.h>
+#include <sys/wait.h>
 
 #ifdef IS_DEBUG_BUILD
 #include <android/log.h>
@@ -274,6 +276,7 @@ namespace reason {
     constexpr jint kLegacyRootArtifact    = 307;
     constexpr jint kRootManagerInstalled  = 308;
     constexpr jint kZygiskModuleMounted   = 309;
+    constexpr jint kZygiskContextNodes    = 310;
 
     constexpr jint kInlineHookPrologue    = 1001;
     constexpr jint kForeignExecMapping    = 1002;
@@ -484,6 +487,187 @@ static bool zygiskNeedleInMapsLine(const std::string& line) {
            hay.find("[anon:zygisk]") != std::string::npos;
 }
 
+/*
+ * The pathname column of one /proc/<pid>/maps line, or empty when the line has
+ * none. Five fields come first (range, perms, offset, dev, inode), then a run
+ * of padding, then the name. The kernel pads a nameless line out to the name
+ * column, so trailing whitespace is trimmed rather than taken as a name.
+ */
+static std::string mapsPathname(const std::string& line) {
+    std::size_t pos = 0;
+    for (int field = 0; field < 5; field++) {
+        while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) pos++;
+        if (pos >= line.size()) return std::string();
+        while (pos < line.size() && line[pos] != ' ' && line[pos] != '\t') pos++;
+    }
+    while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) pos++;
+    std::size_t end = line.size();
+    while (end > pos && std::isspace(static_cast<unsigned char>(line[end - 1]))) end--;
+    return line.substr(pos, end - pos);
+}
+
+/*
+ * One of bionic's property context node arrays, named with PR_SET_VMA_ANON_NAME.
+ * The whole name has to match: a name that only contains the phrase, a file
+ * mapping under /dev/__properties__ and every other anonymous name are not it.
+ */
+static bool isContextNodeMapping(const std::string& line) {
+    static const std::string needle =
+        Deobfuscate(base64_decode("azkqLiJzYyE3NSkkECg2LjwsQiw9YS8mXiwhOThpXjcgJD8U"));
+    return mapsPathname(line) == needle;
+}
+
+// The dynamic linker, which carries its own copy of the property code.
+static bool isDynamicLinkerMapping(const std::string& line) {
+    static const std::string linker = Deobfuscate(base64_decode("HzQtLycsQg=="));
+    static const std::string linker64 = Deobfuscate(base64_decode("HzQtLycsQm5w"));
+    const std::string path = mapsPathname(line);
+    auto endsWith = [&path](const std::string& tail) {
+        return path.size() >= tail.size() &&
+               path.compare(path.size() - tail.size(), tail.size(), tail) == 0;
+    };
+    return endsWith(linker) || endsWith(linker64);
+}
+
+/*
+ * Reason 310's verdict, kept pure so the self test can drive it.
+ *
+ * A normal dynamically linked process holds two context node arrays, the
+ * linker's and libc's. Magisk's built-in Zygisk reads a property inside zygote
+ * through its own copy of the property code, which maps a third, and every app
+ * forked from that zygote inherits it. A freshly exec'd process never passed
+ * through zygote, so it is the baseline for this device.
+ *
+ * The baseline only counts when the child ran, its maps were read to the end,
+ * it was dynamically linked (so the linker's copy is in its count too) and it
+ * held at least one array. Anything short of that is no finding.
+ */
+static bool contextNodeSurplus(bool childRead, bool childHasLinker,
+                               int selfCount, int childCount) {
+    if (!childRead || !childHasLinker) return false;
+    if (childCount < 1) return false;
+    return selfCount > childCount;
+}
+
+struct MapsCount {
+    bool read = false;
+    bool linker = false;
+    int contextNodes = 0;
+};
+
+static void countMapsText(const std::string& text, MapsCount* out) {
+    std::size_t start = 0;
+    while (start < text.size()) {
+        std::size_t nl = text.find('\n', start);
+        if (nl == std::string::npos) nl = text.size();
+        const std::string line = text.substr(start, nl - start);
+        if (isContextNodeMapping(line)) out->contextNodes++;
+        if (isDynamicLinkerMapping(line)) out->linker = true;
+        start = nl + 1;
+    }
+}
+
+/*
+ * Runs /system/bin/cat /proc/self/maps as a fresh process and counts its maps.
+ * The child gets an empty environment so nothing this process inherited can
+ * preload into it. read is set only when the child exited 0, its output was
+ * read to EOF inside the deadline and the budget, and the output was not empty.
+ */
+static MapsCount countFreshProcessMaps() {
+    MapsCount result;
+    int fds[2];
+    if (pipe2(fds, O_CLOEXEC) != 0) return result;
+
+    const std::string catPath = Deobfuscate(base64_decode("Hys9MjgsXXcmKCJmUzkw"));
+    const std::string mapsPath = Deobfuscate(base64_decode("Hyg2Li9mQz0oJ2MkUSg3"));
+
+    char* argv[] = {const_cast<char*>(catPath.c_str()),
+                    const_cast<char*>(mapsPath.c_str()), nullptr};
+    char* envp[] = {nullptr};
+
+    /*
+     * fork and execve rather than posix_spawn, which bionic only has from API
+     * 28. Everything the child touches is built above, so between the fork and
+     * the exec it calls only async-signal-safe functions.
+     */
+    const pid_t pid = fork();
+    if (pid == 0) {
+        if (fds[1] == STDOUT_FILENO) {
+            fcntl(fds[1], F_SETFD, 0);
+        } else if (dup2(fds[1], STDOUT_FILENO) < 0) {
+            _exit(127);
+        }
+        const int devNull = open("/dev/null", O_RDWR);
+        if (devNull >= 0) {
+            dup2(devNull, STDIN_FILENO);
+            dup2(devNull, STDERR_FILENO);
+        }
+        execve(catPath.c_str(), argv, envp);
+        _exit(127);
+    }
+    close(fds[1]);
+    if (pid < 0) {
+        close(fds[0]);
+        return result;
+    }
+
+    std::string text;
+    bool eof = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    char buf[4096];
+    while (true) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        if (left <= 0) break;
+        struct pollfd pfd = {fds[0], POLLIN, 0};
+        const int ready = poll(&pfd, 1, static_cast<int>(left));
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0) break;
+        const ssize_t n = read(fds[0], buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) break;
+        if (n == 0) { eof = true; break; }
+        if (text.size() + static_cast<std::size_t>(n) > procread::kMaxBytes) break;
+        text.append(buf, static_cast<std::size_t>(n));
+    }
+    close(fds[0]);
+
+    if (!eof) kill(pid, SIGKILL);
+    int status = 0;
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    const bool exitedClean = waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+
+    if (!eof || !exitedClean || text.empty()) return result;
+    result.read = true;
+    countMapsText(text, &result);
+    return result;
+}
+
+/*
+ * Reason 310. Compares this process's context node arrays with a fresh
+ * process's on the same device, so the count a device normally carries never
+ * has to be hard coded.
+ */
+static bool detectContextNodeSurplus() {
+    int selfCount = 0;
+    std::ifstream maps(Deobfuscate(base64_decode("Hyg2Li9mQz0oJ2MkUSg3")));
+    if (!maps.is_open()) return false;
+    std::string line;
+    procread::Budget budget;
+    while (std::getline(maps, line)) {
+        if (!budget.take(line.size() + 1)) return false;
+        if (isContextNodeMapping(line)) selfCount++;
+    }
+    maps.close();
+    if (selfCount == 0) return false;
+
+    const MapsCount child = countFreshProcessMaps();
+    return contextNodeSurplus(child.read, child.linker, selfCount, child.contextNodes);
+}
+
 __attribute__((always_inline))
 static inline bool isZygiskActiveEnhanced() {
     bool found = false;
@@ -523,6 +707,11 @@ static inline bool isZygiskActiveEnhanced() {
     __system_property_get("ro.magisk.zygisk", prop);
     if (strlen(prop) > 0 && strcmp(prop, "0") != 0) {
         reason::note(reason::kZygiskProperty);
+        found = true;
+    }
+
+    if (detectContextNodeSurplus()) {
+        reason::note(reason::kZygiskContextNodes);
         found = true;
     }
 
@@ -4734,6 +4923,101 @@ nativeSelfTestImpl(JNIEnv *, jobject) {
         }
         if (start != 0 && end <= start) {
             LOGD("a range was handed back inverted: '%s'", c.line);
+            failures++;
+        }
+    }
+
+    /*
+     * Reason 310 counts only lines whose whole name is bionic's context node
+     * array, and treats a line as the linker only when its name ends in
+     * /linker or /linker64.
+     */
+    struct ContextNodeCase {
+        const char* line;
+        bool expectedNodes;
+        bool expectedLinker;
+    };
+    static const ContextNodeCase kContextNodeCases[] = {
+        {"7035400000-7035401000 rw-p 00000000 00:00 0                          "
+         "[anon:System property context nodes]", true, false},
+        // Trailing padding and a line ending, as a raw read can leave them.
+        {"7035400000-7035401000 rw-p 00000000 00:00 0      "
+         "[anon:System property context nodes]  \n", true, false},
+        {"f0d1c000-f0d1d000 rw-p 00000000 00:00 0          "
+         "[anon:System property context nodes]\r", true, false},
+        {"7035400000-7035401000 rw-p 00000000 00:00 0      "
+         "[anon:System property context nodes2]", false, false},
+        {"7035400000-7035401000 rw-p 00000000 00:00 0      "
+         "[anon:System property context]", false, false},
+        {"7035400000-7035401000 rw-p 00000000 00:00 0      "
+         "x[anon:System property context nodes]", false, false},
+        {"6e23965000-6e23985000 r--s 00000000 00:10 124    "
+         "/dev/__properties__/u:object_r:build_prop:s0", false, false},
+        {"7035400000-7035401000 rw-p 00000000 00:00 0      "
+         "[anon:linker_alloc]", false, false},
+        // A nameless line, padded out to the name column.
+        {"7035400000-7035401000 rw-p 00000000 00:00 0                          ",
+         false, false},
+        {"", false, false},
+        {"7a1c2000-7a1e9000 r--p 00000000 fe:00 512        "
+         "/apex/com.android.runtime/bin/linker64", false, true},
+        {"e8a00000-e8a2c000 r--p 00000000 fe:00 511        "
+         "/system/bin/linker", false, true},
+        {"e8a00000-e8a2c000 r--p 00000000 fe:00 511        "
+         "/system/bin/linker64.bak", false, false},
+        {"e8a00000-e8a2c000 r--p 00000000 fe:00 511        "
+         "/system/lib64/liblinker.so", false, false},
+    };
+    for (const auto& c : kContextNodeCases) {
+        if (isContextNodeMapping(c.line) != c.expectedNodes ||
+            isDynamicLinkerMapping(c.line) != c.expectedLinker) {
+            LOGD("context node line wrong for '%s'", c.line);
+            failures++;
+        }
+    }
+
+    {
+        struct SurplusCase {
+            const char* what;
+            bool childRead;
+            bool childHasLinker;
+            int selfCount;
+            int childCount;
+            bool expected;
+        };
+        static const SurplusCase kSurplus[] = {
+            {"one more than the fresh process", true,  true,  3, 2, true},
+            {"the same as the fresh process",   true,  true,  2, 2, false},
+            {"fewer than the fresh process",    true,  true,  1, 2, false},
+            {"the child read failed",           false, true,  3, 2, false},
+            {"no linker in the child",          true,  false, 3, 2, false},
+            {"the child held none",             true,  true,  3, 0, false},
+            {"nothing read at all",             false, false, 3, 0, false},
+        };
+        for (const auto& c : kSurplus) {
+            if (contextNodeSurplus(c.childRead, c.childHasLinker, c.selfCount,
+                                   c.childCount) != c.expected) {
+                LOGD("context node surplus case wrong: %s", c.what);
+                failures++;
+            }
+        }
+
+        // The text counter over a whole maps dump, as the child hands it back.
+        const std::string dump =
+            "5f00000000-5f00001000 r--p 00000000 fe:00 100    /system/bin/toybox\n"
+            "7a1c2000-7a1e9000 r--p 00000000 fe:00 512        "
+            "/apex/com.android.runtime/bin/linker64\n"
+            "7035400000-7035401000 rw-p 00000000 00:00 0      "
+            "[anon:System property context nodes]\n"
+            "7035500000-7035501000 rw-p 00000000 00:00 0      "
+            "[anon:System property context nodes]\n"
+            "7035600000-7035601000 rw-p 00000000 00:00 0      "
+            "[anon:System property context nodes2]\n";
+        MapsCount counted;
+        countMapsText(dump, &counted);
+        if (counted.contextNodes != 2 || !counted.linker) {
+            LOGD("countMapsText wrong: nodes=%d linker=%d", counted.contextNodes,
+                 counted.linker ? 1 : 0);
             failures++;
         }
     }

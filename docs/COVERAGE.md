@@ -78,7 +78,7 @@ rows that rest on them:
 |---|---|---|---|---|
 | DEBUGGER | TracerPid, FLAG_DEBUGGABLE (release only) | Yes | Both work in-process | Any debugger that clears TracerPid |
 | FRIDA | TCP connect to 27042/27043, thread names, maps scan, parent cmdline, legacy /proc/net/tcp | Partly | Port, thread and maps checks work in-process. Two arms fail open: the parent-cmdline read needs /proc/<ppid>/cmdline, which hidepid denies, and the /proc/net/tcp scan is filtered empty for untrusted_app on Android 10+. Where that table is readable (API 24 to 28, device-wide) reason 203 fires only on a row whose local port is 27042 or 27043 and whose state is 0A (LISTEN); it used to match the port anywhere on the line, so another app's connection to a remote server on 27042 counted | A gadget on a non-default port with renamed threads |
-| ZYGISK | maps needles, env vars, ro.magisk.zygisk, /data/adb probes, root-manager packages, su and busybox paths, module names from mountinfo | Yes | Fires on the test device via maps and the new mountinfo module-name harvest. Busybox (306) is noted only beside another arm in this group and never sets the bit alone, because OEMs ship it in /system/bin, /system/xbin or /vendor/bin of production images | Trace-cleaning Zygisk implementations, denylist, a renamed manager package |
+| ZYGISK | maps needles, env vars, ro.magisk.zygisk, /data/adb probes, root-manager packages, su and busybox paths, module names from mountinfo | Yes | Fires on the test device via maps and the new mountinfo module-name harvest. Busybox (306) is noted only beside another arm in this group and never sets the bit alone, because OEMs ship it in /system/bin, /system/xbin or /vendor/bin of production images. Reason 310 fires when this process holds more `[anon:System property context nodes]` mappings than a freshly exec'd `cat` on the same device, which is the copy Magisk's built-in Zygisk leaves in zygote; see the section on it below | Trace-cleaning Zygisk implementations, denylist, a renamed manager package |
 | ROOT_HIDER | mountinfo source and mount-root analysis, an overlay over /system that has a writable layer, anonymous rwxp count | Yes | Fires on the test device: 6 tmpfs mounts over system partitions whose source is not tmpfs, plus one /adb/ bind that leaks the module name. Reason 905 adds the case where a root tmpfs shadows nothing at all, which is what a module-less install looks like and what returned a mask of zero on a live Magisk 31.1 emulator. It matches the mount source against a needle rather than reporting any non-`tmpfs` source, because an unrooted API 23 image mounts `/sys/fs/cgroup` as `- tmpfs none` and the general rule would have convicted it. See the section on it below | The app being on the denylist, and SUSFS sus_mount, which falsifies mountinfo in kernel. 905 specifically is defeated by renaming the mount source, which is one line for whoever ships it |
 | BOOTLOADER | verifiedbootstate, flash.locked, veritymode, vbmeta.device_state, ro.debuggable, ro.secure, oem_unlock_allowed | Partly | Reads what the properties say. ro.secure is labelled userdebug_or_eng_prop and is denied to untrusted_app, so that arm silently no-ops. oem_unlock_allowed (508) is the Developer options switch, which a locked retail phone can have on, so it is noted only beside another arm and never sets the bit alone | Any resetprop-based property sanitizer; all of these are ordinary properties |
 | SIGNATURE | signing cert SHA-256 against a build-time digest, fail-closed | Yes | Works; compiled out in debug and when no digest is supplied | Signature-spoofing frameworks that swap the PackageInfo CREATOR |
@@ -1317,6 +1317,87 @@ does. The 47 non-UI and the 6 UI instrumented tests pass on all seven.
 Not measured: any hider but Magisk 28.1 with Zygisk, the DenyList and Shamiko.
 ReZygisk, NeoZygisk, KernelSU and APatch are read from source above and have
 not been run. API 29 has been run on a stock phone only.
+
+## A property context copy that only zygote carries
+
+Reason 310: this process carries a property context map a freshly started
+process does not.
+
+bionic names the array that holds its property context nodes with
+`prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, ...)`, and the name is
+`System property context nodes`. A normal dynamically linked process has two
+such mappings: one from the dynamic linker's copy of the property code and one
+from libc's.
+
+Magisk v27.0 to v31.1, every current stable release, with built-in Zygisk
+enabled calls `get_prop(NBPROP)` in `post_native_bridge_load()` inside zygote.
+That read goes through Magisk's own fork of bionic's property code
+(`topjohnwu/system_properties` at `2bf706b`, `contexts_serialized.cpp:53`),
+which maps a third context node array under the same name. Every app forked
+from zygote inherits it, with the app on the DenyList and under Shamiko too.
+Magisk fixed it upstream in `topjohnwu/Magisk@7dc1ba9` (2026-12-10, "zygisk:
+fix dangling VMA name left in apps"), which is not in a release yet.
+
+The arm counts the lines of `/proc/self/maps` whose name is exactly
+`[anon:System property context nodes]`. A name that only contains the phrase,
+a file mapping under `/dev/__properties__` and every other anonymous name do
+not count. It then forks and execs `/system/bin/cat /proc/self/maps` with an
+empty environment and counts the same lines in what the child prints. The
+child never passed through zygote, so it is the baseline for this device and
+no count has to be hard coded.
+
+It fires only when the child exited cleanly, its output was read to the end
+within two seconds, the child's maps show the dynamic linker (a name ending in
+`/linker` or `/linker64`), the child held at least one array, and this process
+holds more than the child. Anything else is silence: a refused fork, a timeout,
+an empty read, no linker line, or a child that held none. The decision is a
+pure function, and the engine's self test drives it and the line classifier
+with fixtures.
+
+### What was measured
+
+Measured 2026-12-20. A freshly exec'd shell process reads 2 on eight devices,
+API 29 to 35, kernels 4.14 to 5.15, a 32-bit itel among them. A stock API 33
+emulator reads 2 in zygote64 and in five app processes. A Pixel 7a on Magisk
+28.1 with Zygisk and Shamiko and a Nothing A142 on Magisk 30.7 with Zygisk read
+3 in zygote64 and in every app process.
+
+### What defeats it
+
+- Magisk past `7dc1ba9`, which will be the next release.
+- Magisk with Zygisk disabled, which never makes the read in zygote.
+- A different Zygisk implementation. ZygiskNext, ReZygisk and NeoZygisk have
+  not been measured.
+- Kernels that store only a pointer to the name, the style before 5.17. Once
+  Zygisk unloads from the app, the name of Magisk's copy points at freed memory
+  and reads as garbage, so the arm does not count it. This is a known miss.
+- Anything that renames or unmaps the leftover mapping.
+
+### What could still falsely accuse
+
+- A stock zygote that preloads a library carrying its own statically linked
+  property reader. None of the devices measured does.
+- A device whose `/system/bin/cat` is statically linked, which would hold one
+  array fewer than an app. The arm requires the linker in the child's maps, so
+  a static child is silence.
+
+### What it has been measured on
+
+Measured 2026-12-20 on the debug build of the commit that added it, through
+`VerdictDumpInstrumentedTest` and the full instrumented suite, which runs the
+native self test with the new fixtures in it.
+
+- Pixel 7a, Android 15, Magisk 28.1 with Zygisk, Shamiko and Vector:
+  `0x4106 [201, 305, 310, 901, 905, 1206]`, the 3.4 verdict plus 310. 54 of 54
+  tests pass.
+- Nothing Phone (2a), Android 14, Magisk 30.7 with Zygisk:
+  `0x114 [305, 308, 310, 501, 504, 505, 508, 901, 905]`, the 3.4 verdict plus
+  310. 54 of 54 tests pass.
+- Stock SM-G780G, Mobicel IX PRO, itel A632WM and Huawei EVE-LX9: `0x0 []`.
+  The SM-G780G and the IX PRO pass 54 of 54. The Huawei passes the 48 tests
+  that do not drive the screen; the six Espresso tests could not get window
+  focus. The itel's suite did not finish and was stopped, so only its verdict
+  counts. The moto g04 did not run.
 
 ## A patch level the property was rewritten to match
 
