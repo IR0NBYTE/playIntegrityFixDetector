@@ -709,6 +709,36 @@ the revocation row, which is never evaluated on a chain that stops at a trust
 gate. A unit test builds the card from the outcome this gate returns and holds
 it to exactly those two rows and no finding.
 
+### The post-quantum root Google added in October 2026
+
+Google's root download now holds a third certificate: PQC Key Attestation
+CA1, self-signed, ML-DSA-87, valid from 2026-10-30 to 2036-10-30. It is not
+pinned here, on purpose. Google's key attestation page says this root signs
+chains only for post-quantum keys, on devices whose secure hardware supports
+them, and that chains for EC and RSA keys keep ending in the ECDSA or RSA
+root. Every key this app asks for is EC or RSA, so no genuine chain it
+receives can end there.
+
+Pinning it anyway would not be free. Every pinned root's notBefore is one of
+the witnesses the validity row builds its clock floor from, so the floor would
+move to 2026-10-30 and a device whose clock sits before that would read
+CLOCK_BEHIND because of a root none of its chains use.
+
+If a chain for one of our keys did end in it, neither outcome accuses a
+genuine device, because Google says a classical key's chain never ends there.
+Where the platform can verify ML-DSA, the chain verifies and ends in a
+self-signed root this build does not recognise, which is the unverifiable row
+above. Where it cannot, the link fails to verify and 1201 convicts it before
+the root is looked at: the chain signature gate counts an algorithm the
+platform does not know as a broken link. That stays as it is, because a gate
+that let an unknown algorithm through would pass a chain of junk signatures
+under any algorithm the device cannot check. It has to change the day this
+app requests an ML-DSA key.
+
+Checked 2026-12-20 against `https://android.googleapis.com/attestation/root`,
+which serves three roots, and the root certificates section of the key
+attestation page on developer.android.com.
+
 ## An overlay over /system that a stock phone has
 
 Reason 903 used to fire on any overlay mounted at or under `/system`. The
