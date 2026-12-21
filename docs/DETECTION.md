@@ -273,6 +273,14 @@ reasons were accusing a genuine device.
 
 The reason table goes from 74 codes to 76.
 
+## Outcome (unreleased, 2026-12-20)
+
+| Item | Outcome | Evidence |
+|---|---|---|
+| Reason 310, more property context node arrays than a freshly exec'd process | Landed, **witnessed** | Magisk v27.0 to v31.1 with built-in Zygisk reads a property inside zygote through its own fork of bionic's property code (`topjohnwu/system_properties` `2bf706b`, `contexts_serialized.cpp:53`), which maps a third `[anon:System property context nodes]` array that every app inherits, DenyList and Shamiko included. Fixed upstream in `topjohnwu/Magisk@7dc1ba9` (2026-12-10), not released. The arm counts exact-name lines in its own maps and in the maps of a freshly exec'd `/system/bin/cat`, and fires only when the child was read to the end, shows the dynamic linker, holds at least one array and this process holds more. Measured by hand 2026-12-20: 2 in a fresh process on eight devices, 2 in zygote64 and five apps on a stock API 33 emulator, 3 in zygote64 and every app on a Pixel 7a (Magisk 28.1, Zygisk, Shamiko) and a Nothing A142 (Magisk 30.7, Zygisk). Witnessed by the build on the same two phones, which now report 310, and on four stock phones that stay at `0x0 []`. Blind on kernels before 5.17, where the leftover name dangles once Zygisk unloads. See COVERAGE.md |
+
+The reason table goes from 76 codes to 77.
+
 ## Sequencing
 
 1. D1 first. It is the smallest change with the highest live value and it closes

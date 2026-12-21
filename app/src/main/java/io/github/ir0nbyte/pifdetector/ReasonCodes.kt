@@ -64,6 +64,8 @@ object ReasonCodes {
             "A known root manager package is installed"),
         Reason(309, DetectionResult.DETECTION_ZYGISK,
             "A Zygisk module is bind mounted into this process"),
+        Reason(310, DetectionResult.DETECTION_ZYGISK,
+            "This process carries a property context map a freshly started process does not"),
 
         Reason(501, DetectionResult.DETECTION_BOOTLOADER,
             "ro.boot.verifiedbootstate is not green"),
